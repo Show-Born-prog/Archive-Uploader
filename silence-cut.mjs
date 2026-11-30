@@ -1,0 +1,240 @@
+import { spawn } from 'node:child_process';
+import { mkdir, realpath, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { basename, join, parse, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { fileURLToPath } from 'node:url';
+import { findSpeechGaps } from './src/silero.mjs';
+import { buildReport, timecode } from './src/report.mjs';
+
+const projectDir = fileURLToPath(new URL('.', import.meta.url));
+const ticksPerSecond = 50;
+const inputFlags = ['-hide_banner', '-nostdin', '-copyts', '-start_at_zero'];
+const localInput = ['-protocol_whitelist', 'file,pipe'];
+
+function run(tool, args, { onStderr = () => {}, onStdout } = {}) {
+  const child = spawn(tool, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let errors = '';
+  let output = '';
+  child.stderr.setEncoding('utf8').on('data', (chunk) => {
+    errors = (errors + chunk).slice(-3000);
+    onStderr(chunk);
+  });
+  if (!onStdout) {
+    child.stdout.setEncoding('utf8').on('data', (chunk) => { output += chunk; });
+  }
+  const done = new Promise((resolve, reject) => {
+    child.once('error', (error) => {
+      reject(error.code === 'ENOENT' ? new Error(`${tool} が見つかりません。PATH を確認してください。`) : error);
+    });
+    child.once('close', (code) => {
+      if (code === 0) resolve(output);
+      else reject(new Error(`${tool} が終了しました (${code})。\n${errors.trim()}`));
+    });
+  });
+  if (!onStdout) return done;
+  let cancelledByConsumer = false;
+  const consumed = onStdout(child.stdout).catch((error) => {
+    if (child.exitCode === null && child.signalCode === null) cancelledByConsumer = child.kill();
+    throw error;
+  });
+  return Promise.allSettled([done, consumed]).then(([processResult, streamResult]) => {
+    if (processResult.status === 'rejected' && !cancelledByConsumer) throw processResult.reason;
+    if (streamResult.status === 'rejected') throw streamResult.reason;
+    return streamResult.value;
+  });
+}
+
+async function probe(file) {
+  const { streams, format } = JSON.parse(await run('ffprobe', [
+    '-v', 'error', ...localInput, '-show_streams', '-show_format', '-of', 'json', file
+  ]));
+  const video = streams.find((stream) => stream.codec_type === 'video' && !stream.disposition?.attached_pic);
+  const audio = streams.find((stream) => stream.codec_type === 'audio');
+  if (!video || !audio) throw new Error('映像と音声の両方がある動画ファイルを指定してください。');
+  const offset = Number(format.start_time ?? 0);
+  const startTime = (stream) => Math.max(0, Number(stream.start_time ?? offset) - offset);
+  const reportedDuration = Number(format.duration);
+  const endTime = (stream) => Number.isFinite(Number(stream.duration))
+    ? startTime(stream) + Number(stream.duration) : reportedDuration;
+  const duration = Math.max(endTime(video), endTime(audio));
+  if (!Number.isFinite(duration) || duration <= 0) throw new Error('動画の長さを取得できませんでした。');
+  return { video, audio, start: startTime(video), duration, displayedDuration: reportedDuration || duration };
+}
+
+function alignedAudio(sampleRate, duration) {
+  return `aresample=${sampleRate}:async=1:first_pts=0,apad,atrim=end=${duration}`;
+}
+
+async function findQuietGaps(input, media, options) {
+  const gaps = [];
+  let pending = '';
+  let start;
+  const scan = (chunk) => {
+    pending += chunk;
+    const lines = pending.split(/\r?\n/);
+    pending = lines.pop();
+    for (const line of lines) {
+      const event = /silence_(start|end):\s*(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)/i.exec(line);
+      if (!event) continue;
+      if (event[1] === 'start') start = Number(event[2]);
+      else if (start !== undefined) {
+        gaps.push([start, Number(event[2])]);
+        start = undefined;
+      }
+    }
+  };
+  await run('ffmpeg', [...inputFlags, '-loglevel', 'info', '-nostats', ...localInput, '-i', input,
+    '-map', `0:${media.audio.index}`, '-af', `${alignedAudio(48000, media.duration)},silencedetect=n=${options.noiseDb}dB:d=${options.minSilence}`,
+    '-f', 'null', '-'], { onStderr: scan });
+  scan('\n');
+  if (start !== undefined) gaps.push([start, media.duration]);
+  return gaps;
+}
+
+function planCuts(gaps, media, { minSilence, keep }) {
+  // Round inward so boundaries never remove more of a gap than requested.
+  const cuts = [];
+  let removed = 0;
+  for (const [gapStart, gapEnd] of gaps) {
+    const start = Math.max(media.start, gapStart);
+    const end = Math.min(media.duration, gapEnd);
+    if (end - start + 1e-6 < minSilence) continue;
+    const fromTick = Math.ceil((start + keep / 2) * ticksPerSecond - 1e-7);
+    const toTick = Math.floor((end - keep / 2) * ticksPerSecond + 1e-7);
+    if (toTick <= fromTick) continue;
+    const length = toTick - fromTick;
+    cuts.push({ start, end, fromTick, toTick, from: fromTick / ticksPerSecond, to: toTick / ticksPerSecond,
+      at: (fromTick - removed) / ticksPerSecond, remaining: end - start - length / ticksPerSecond });
+    removed += length;
+  }
+  return cuts;
+}
+
+function cutExpression(cuts, position, boundary, during, outside) {
+  // A balanced expression keeps per-frame work logarithmic in the number of edits.
+  function timeRange(first, last) {
+    if (first === last) return outside(first);
+    const middle = Math.floor((first + last) / 2);
+    const cut = cuts[middle];
+    return `if(lt(${position},${boundary(cut.fromTick)}),${timeRange(first, middle)},if(lt(${position},${boundary(cut.toTick)}),${during(middle)},${timeRange(middle + 1, last)}))`;
+  }
+  return timeRange(0, cuts.length);
+}
+
+async function render(input, output, filterFile, media, cuts) {
+  const seconds = (tick) => tick / ticksPerSecond;
+  const selectVideo = cutExpression(cuts, 't', seconds, () => 0, () => 1);
+  const selectAudio = cutExpression(cuts, 'n', (tick) => tick, () => 0, () => 1);
+  const removedAt = (index) => index === 0 ? 0 : Math.round((cuts[index - 1].to - cuts[index - 1].at) * 90000);
+  const shiftVideo = cutExpression(cuts, 'T', seconds, removedAt, removedAt);
+  const filters = [
+    `[0:${media.video.index}]select='${selectVideo}',settb=1/90000,setpts='PTS-(${shiftVideo})',pad=ceil(iw/2)*2:ceil(ih/2)*2[v]`,
+    `[0:${media.audio.index}]${alignedAudio(48000, media.duration)},asetnsamples=n=960:p=0,aselect='${selectAudio}',asetpts=N/SR/TB[a]`
+  ];
+  await writeFile(filterFile, filters.join(';\n'), { flag: 'wx' });
+  await run('ffmpeg', [...inputFlags, '-loglevel', 'warning', '-stats_period', '15', ...localInput, '-i', input,
+    '-/filter_complex', filterFile, '-map', '[v]', '-map', '[a]', '-fps_mode', 'vfr', '-enc_time_base', '1:90000',
+    '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
+    '-map_metadata', '-1', '-map_chapters', '-1', '-movflags', '+faststart', '-n', output], {
+    onStderr: (chunk) => { if (process.stderr.isTTY) process.stderr.write(chunk); }
+  });
+}
+
+function numberOption(values, name, fallback, min, max) {
+  const raw = values[name];
+  const value = raw === undefined ? fallback : Number(raw);
+  if (raw?.trim() === '' || !Number.isFinite(value) || value < min || value > max) {
+    throw new Error(`--${name} は ${min}〜${max} の数値で指定してください。`);
+  }
+  return value;
+}
+
+async function makeRunDir(root, input) {
+  await mkdir(root, { recursive: true });
+  const name = parse(input).name.slice(0, 36).replace(/[. ]+$/, '') || 'video';
+  for (let attempt = 1; ; attempt++) {
+    const path = join(root, `${name}-cut-${attempt}`);
+    try {
+      await mkdir(path);
+      return path;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+    }
+  }
+}
+
+async function main() {
+  const { values, positionals } = parseArgs({ allowPositionals: true, options: {
+    help: { type: 'boolean', short: 'h' }, detector: { type: 'string' },
+    'noise-db': { type: 'string' }, 'min-silence': { type: 'string' }, keep: { type: 'string' },
+    'speech-threshold': { type: 'string' }, 'output-dir': { type: 'string' }
+  } });
+  if (values.help || process.argv.length === 2) {
+    console.log('使い方: node silence-cut.mjs [設定] "動画ファイルのパス"\n' +
+      '  --detector volume|silero (初期値 volume)\n' +
+      '  --min-silence 秒 (3)  --keep 秒 (1)\n' +
+      '  --noise-db dB (-45、変更時は --noise-db=-50 の形式)\n' +
+      '  --speech-threshold 確率 (0.35)  --output-dir 出力先');
+    return;
+  }
+  if (positionals.length !== 1) throw new Error('動画ファイルを1本指定してください。');
+  const detector = values.detector ?? 'volume';
+  if (!['volume', 'silero'].includes(detector)) throw new Error('--detector は volume または silero を指定してください。');
+  if ((detector === 'volume' && values['speech-threshold'] !== undefined) ||
+      (detector === 'silero' && values['noise-db'] !== undefined)) {
+    throw new Error('--noise-db は volume 用、--speech-threshold は silero 用です。');
+  }
+  const options = {
+    detector, noiseDb: numberOption(values, 'noise-db', -45, -100, -1),
+    minSilence: numberOption(values, 'min-silence', 3, 0.2, 600),
+    keep: numberOption(values, 'keep', 1, 0.2, 600),
+    speechThreshold: numberOption(values, 'speech-threshold', 0.35, 0.01, 0.99)
+  };
+  if (options.keep >= options.minSilence) throw new Error('--keep は --min-silence より短くしてください。');
+  const input = await realpath(resolve(positionals[0]));
+  if (!(await stat(input)).isFile()) throw new Error('動画ファイルを1本指定してください。');
+  const media = await probe(input);
+  console.log(`無言を検出中 (${detector})  ${basename(input)}  ${timecode(media.displayedDuration)}`);
+  const gaps = detector === 'silero'
+    ? await findSpeechGaps((consume) => run('ffmpeg', [
+      ...inputFlags, '-loglevel', 'error', ...localInput, '-i', input,
+      '-filter_complex', `[0:${media.audio.index}]aformat=channel_layouts=mono,${alignedAudio(16000, media.duration)},` +
+        'asplit[raw][bass];[bass]highpass=f=450,highpass=f=450,volume=6dB[filtered];' +
+        '[raw][filtered]join=inputs=2:channel_layout=stereo:map=0.0-FL|1.0-FR[signals]',
+      '-map', '[signals]', '-f', 'f32le', 'pipe:1'
+    ], { onStdout: consume }), join(projectDir, '.cache', 'silero_vad.onnx'), media.duration, options)
+    : await findQuietGaps(input, media, options);
+  const unconfirmedSpeech = gaps.length === 1 && gaps[0][0] <= 0.02 && gaps[0][1] >= media.duration - 0.02;
+  const cuts = unconfirmedSpeech ? [] : planCuts(gaps, media, options);
+  const root = values['output-dir'] ? resolve(values['output-dir']) : join(projectDir, 'silence-cut-output');
+  const dir = await makeRunDir(root, input);
+  const report = join(dir, 'compare.html');
+  const output = join(dir, 'trimmed.mp4');
+  const pendingOutput = join(dir, 'rendering.mp4');
+  const filters = join(dir, 'filters.txt');
+  let outputDuration = media.displayedDuration;
+  try {
+    if (cuts.length) {
+      console.log(`${cuts.length}箇所を短縮中…`);
+      await render(input, pendingOutput, filters, media, cuts);
+      outputDuration = (await probe(pendingOutput)).displayedDuration;
+      await unlink(filters);
+      await rename(pendingOutput, output);
+    }
+    await writeFile(report, buildReport({ input, hasOutput: cuts.length > 0, originalDuration: media.displayedDuration,
+      outputDuration, cuts, options, unconfirmedSpeech }), { flag: 'wx' });
+  } catch (error) {
+    await Promise.allSettled([report, output, pendingOutput, filters].map((path) => unlink(path)));
+    await rmdir(dir).catch(() => {});
+    throw error;
+  }
+  if (unconfirmedSpeech) console.log('音声の判定全体が無言だったため、変更を見送りました。');
+  else if (cuts.length === 0) console.log('カット対象はありません。');
+  console.log(`${timecode(media.displayedDuration)} → ${timecode(outputDuration)}\n比較レポート  ${report}`);
+  if (cuts.length) console.log(`短縮した動画  ${output}`);
+}
+
+main().catch((error) => {
+  console.error(`エラー  ${error.message}`);
+  process.exitCode = 1;
+});
