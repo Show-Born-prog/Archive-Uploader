@@ -4,7 +4,8 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 . (Join-Path $PSScriptRoot 'app-progress.ps1')
 
 $icon = [Windows.Forms.NotifyIcon]::new()
-$icon.Icon = [Drawing.SystemIcons]::Application
+$trayIcon = [Drawing.Icon]::new((Join-Path $PSScriptRoot 'ui\archive-uploader.ico'))
+$icon.Icon = $trayIcon
 $icon.Text = 'Archive-Uploader · 定期実行を開始中'
 $icon.Visible = $true
 $exitCode = 1
@@ -75,5 +76,6 @@ try {
     if ($process) { $process.Dispose() }
     $icon.Visible = $false
     $icon.Dispose()
+    $trayIcon.Dispose()
 }
 $exitCode

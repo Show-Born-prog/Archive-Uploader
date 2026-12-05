@@ -29,6 +29,8 @@ $stateFiles = @('settings.json', 'state.json', 'twitch.json', 'youtube.json', 'y
 
 [Windows.Forms.Application]::EnableVisualStyles()
 $form = [Windows.Forms.Form]::new()
+$windowIcon = [Drawing.Icon]::new((Join-Path $uiPath 'archive-uploader.ico'))
+$form.Icon = $windowIcon
 $form.Text = 'Archive Uploader'
 $form.StartPosition = 'CenterScreen'
 $form.AutoScaleMode = 'Dpi'
@@ -378,5 +380,5 @@ $form.Add_Shown({
 })
 $form.Add_FormClosing({ Stop-YouTubeAuthorization; $script:ready = $false })
 try { [Windows.Forms.Application]::Run($form) }
-finally { $timer.Dispose(); $form.Dispose() }
+finally { $timer.Dispose(); $form.Dispose(); $windowIcon.Dispose() }
 if ($script:initializationError) { throw $script:initializationError }
