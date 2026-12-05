@@ -10,7 +10,7 @@ YouTube や Twitch の配信アーカイブから長い無言を短縮し、自�
 
 ## インストール手順
 
-1. Windows x64 で `Archive-Uploader-preview-windows-x64.zip` を書き込み可能なフォルダーに展開します。
+1. Windows x64 版の [Archive-Uploader-v1.0.0-windows-x64.zip](https://github.com/Show-Born-prog/Archive-Uploader/releases/download/v1.0.0/Archive-Uploader-v1.0.0-windows-x64.zip) を入手し、書き込み可能なフォルダーに展開します。
 2. 展開したフォルダーの `Archive-Uploader.cmd` をダブルクリックします。起動には [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/#download) が必要です。
 3. 「接続」の「動作環境」で未導入のツールがあれば、「不足ツールを一括導入」を押します。一括導入には WinGet とインターネット接続が必要です。
 
