@@ -13,8 +13,8 @@ const defaultNoiseDb = -30;
 const inputFlags = ['-hide_banner', '-nostdin', '-copyts', '-start_at_zero'];
 const localInput = ['-protocol_whitelist', 'file,pipe'];
 
-function run(tool, args, { onStderr = () => {}, onStdout, env } = {}) {
-  const child = spawn(tool, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env });
+function run(tool, args, { onStderr = () => {}, onStdout } = {}) {
+  const child = spawn(tool, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
   let errors = '';
   let output = '';
   child.stderr.setEncoding('utf8').on('data', (chunk) => {
@@ -177,7 +177,7 @@ async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     help: { type: 'boolean', short: 'h' }, detector: { type: 'string' },
     'noise-db': { type: 'string' }, 'min-silence': { type: 'string' }, keep: { type: 'string' },
-    'speech-threshold': { type: 'string' }, 'output-dir': { type: 'string' }, 'open-report': { type: 'boolean' },
+    'speech-threshold': { type: 'string' }, 'output-dir': { type: 'string' },
     json: { type: 'boolean' }
   } });
   if (values.help || process.argv.length === 2) {
@@ -251,16 +251,6 @@ async function main() {
   if (cuts.length) log(`短縮した動画  ${output}`);
   if (values.json) console.log(JSON.stringify({ report, media: cuts.length ? output : input,
     originalDuration: media.displayedDuration, outputDuration, cuts: cuts.length, unconfirmedSpeech }));
-  if (values['open-report']) {
-    const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    try {
-      await run(shell, ['-NoProfile', '-NonInteractive', '-Command', 'Invoke-Item -LiteralPath $env:ARCHIVE_UPLOADER_REPORT -ErrorAction Stop'], {
-        env: { ...process.env, ARCHIVE_UPLOADER_REPORT: report }
-      });
-    } catch (error) {
-      throw new Error(`比較レポートを自動で開けませんでした。上のパスから開いてください。\n${error.message}`);
-    }
-  }
 }
 
 main().catch((error) => {
