@@ -2,6 +2,10 @@
 /fixtures/
 /node_modules/
 /silence-cut-output/
+/app-data/
+/design-preview/
+/dist/
+**/client_secret*.json
 /.env
 /.env.*
 *.pem

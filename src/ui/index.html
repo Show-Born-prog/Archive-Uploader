@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src data:; form-action 'none'; base-uri 'none'" />
+  <title>Archive Uploader</title>
+  <link rel="stylesheet" href="kawaii.css" />
+  <script type="module" src="window.js"></script>
+</head>
+<body>
+<div id="archive-kawaii-v2" lang="ja" aria-label="Archive Uploader">
+  <div class="au2-window">
+    <span class="au2-frame-star au2-frame-star-top" aria-hidden="true"></span>
+    <span class="au2-frame-star au2-frame-star-bottom" aria-hidden="true"></span>
+    <header class="au2-title">
+      <span class="au2-logo" aria-hidden="true"></span>
+      <h1>Archive Uploader</h1>
+      <span class="au2-sparkles" aria-hidden="true"><i></i><i></i><i></i></span>
+    </header>
+
+    <nav class="au2-tabs" aria-label="画面切り替え">
+      <button type="button" data-tab="auto" aria-controls="au2-auto" aria-pressed="false">自動取得</button>
+      <button type="button" data-tab="cut" aria-controls="au2-cut" aria-pressed="true">無言カット</button>
+      <button type="button" data-tab="connection" aria-controls="au2-connection" aria-pressed="false">接続</button>
+      <!-- Tab cat by Last tick, recolored for Archive Uploader. -->
+      <picture class="au2-tab-cat" aria-hidden="true">
+        <source media="(prefers-reduced-motion: reduce)" />
+        <img alt="" hidden />
+      </picture>
+    </nav>
+
+    <div class="au2-content">
+      <section class="au2-columns" data-panel="cut" id="au2-cut" aria-label="無言カット">
+        <form class="au2-column" data-form="cut">
+          <h2>短縮する無言の設定</h2>
+          <label class="au2-field">
+            <span class="au2-field-caption">検出方法</span>
+            <span class="au2-field-control">
+              <select name="detector" data-detector>
+                <option value="volume">音量</option>
+                <option value="silero">Silero（BGMのある動画）</option>
+              </select>
+            </span>
+          </label>
+          <div class="au2-setting-action">
+            <p data-detector-help hidden>Silero 未導入 <button type="button" class="au2-text-button" data-action="environment">動作環境へ</button></p>
+          </div>
+          <div class="au2-fields">
+            <label class="au2-field">
+              <span class="au2-field-caption">短縮する無言（秒）</span>
+              <span class="au2-field-control"><input name="minSilence" type="number" min="0.2" max="600" step="0.1" required /></span>
+            </label>
+            <label class="au2-field">
+              <span class="au2-field-caption">短縮後に残す秒数</span>
+              <span class="au2-field-control"><input name="keep" type="number" min="0.2" max="600" step="0.1" required /></span>
+            </label>
+          </div>
+          <div class="au2-threshold">
+            <label class="au2-field" data-threshold="volume">
+              <span class="au2-field-caption">音量のしきい値（dBFS）</span>
+              <span class="au2-field-control"><input name="noiseDb" type="number" min="-100" max="-1" step="1" required /></span>
+            </label>
+            <label class="au2-field" data-threshold="silero" hidden>
+              <span class="au2-field-caption">発話のしきい値</span>
+              <span class="au2-field-control"><input name="speechThreshold" type="number" min="0.01" max="0.99" step="0.01" required /></span>
+            </label>
+            <p data-threshold-note>小さな声が切れるときは値を下げます。</p>
+          </div>
+          <div><button type="submit" class="au2-primary">無言カット設定を保存</button></div>
+        </form>
+
+        <section class="au2-column" aria-labelledby="au2-process">
+          <div class="au2-progress-head">
+            <h2 id="au2-process">単品カット</h2>
+            <div class="au2-progress-host" data-progress-host="cut">
+              <div class="au2-header-progress" data-progress hidden>
+                <div class="au2-progress-meter">
+                  <progress value="0" max="100" aria-label="進捗"></progress>
+                </div>
+                <span class="au2-progress-percent" aria-hidden="true">0%</span>
+              </div>
+            </div>
+          </div>
+          <div class="au2-section">
+            <h3>ローカル動画で試す</h3>
+            <div class="au2-row au2-file">
+              <span data-file-name></span>
+              <button type="button" data-action="choose-file">動画を選ぶ…</button>
+            </div>
+            <div class="au2-actions">
+              <button type="button" data-job="trial" class="au2-primary">試し切り</button>
+              <button type="button" data-action="trial-report" disabled>比較レポート</button>
+              <div class="au2-actions au2-trial-destination" role="group" aria-label="試し切りの保存先">
+                <button type="button" data-action="change-trial-directory" disabled>保存先を変更…</button>
+                <button type="button" data-action="open-trial-directory" disabled>保存先を開く</button>
+              </div>
+            </div>
+          </div>
+
+          <form class="au2-section" data-form="post">
+            <div class="au2-field au2-field-url">
+              <h3 class="au2-field-caption"><label for="au2-url">アーカイブURLから投稿</label></h3>
+              <span class="au2-field-control"><input id="au2-url" type="url" spellcheck="false" required /></span>
+            </div>
+            <p data-post-destination>投稿先　未接続</p>
+            <div class="au2-actions">
+              <button type="submit" data-job="post" class="au2-primary">短縮して投稿</button>
+              <button type="button" data-action="post-video" disabled>YouTubeで開く</button>
+              <button type="button" data-action="post-report" disabled>比較レポート</button>
+            </div>
+          </form>
+          <div class="au2-result-details" data-cut-detail>
+            <p data-trial-status aria-live="polite"></p>
+            <p data-post-status aria-live="polite"></p>
+          </div>
+        </section>
+      </section>
+
+      <section class="au2-columns" data-panel="auto" id="au2-auto" aria-label="自動取得" hidden>
+        <form class="au2-column" data-form="auto">
+          <h2>取得する配信</h2>
+          <div class="au2-source-picker">
+            <div class="au2-source-choice">
+              <button type="button" data-source-picker aria-label="取得設定を選ぶ" aria-haspopup="listbox" aria-expanded="false" aria-controls="au2-source-choices" disabled>
+                <span data-source-label></span>
+              </button>
+              <div id="au2-source-choices" class="au2-source-choices" role="listbox" aria-label="取得設定" hidden></div>
+            </div>
+            <button type="button" data-action="add-source">追加</button>
+            <button type="button" data-action="delete-source">削除</button>
+          </div>
+          <div class="au2-fields au2-source-fields">
+            <div class="au2-field au2-source-channel-field">
+              <span class="au2-field-caption">
+                <label for="au2-source-channel" data-source-channel>Twitchチャンネル名</label>
+                <button type="button" data-youtube-channel-help aria-label="YouTubeチャンネルの入力形式" aria-describedby="au2-youtube-channel-hint" hidden>?</button>
+              </span>
+              <span class="au2-field-control"><input id="au2-source-channel" name="channel" spellcheck="false" maxlength="25" /></span>
+              <span id="au2-youtube-channel-hint" class="au2-channel-hint" role="tooltip" hidden>チャンネルURL、@ハンドル、<wbr><span>またはチャンネルID</span></span>
+            </div>
+            <label class="au2-field">
+              <span class="au2-field-caption">取得元</span>
+              <span class="au2-field-control"><select name="platform"><option value="twitch">Twitch</option><option value="youtube">YouTube</option></select></span>
+            </label>
+          </div>
+          <div class="au2-fields au2-filter-fields">
+            <label class="au2-field">
+              <span class="au2-field-caption">タイトルのキーワード</span>
+              <span class="au2-field-control"><input name="keywords" maxlength="500" /></span>
+            </label>
+            <label class="au2-field" data-source-category>
+              <span class="au2-field-caption">Twitchカテゴリー</span>
+              <span class="au2-field-control"><input name="categories" maxlength="500" /></span>
+            </label>
+          </div>
+          <p data-source-help>タイトルかカテゴリーのどちらかに一致。複数は「、」で区切ります。</p>
+          <div class="au2-fields">
+            <label class="au2-field">
+              <span class="au2-field-caption">初回にさかのぼる日数</span>
+              <span class="au2-field-control"><input name="days" type="number" min="0" max="30" required /></span>
+            </label>
+            <label class="au2-field">
+              <span class="au2-field-caption">毎日の実行時刻</span>
+              <span class="au2-field-control"><input name="time" type="time" required /></span>
+            </label>
+          </div>
+          <div><button type="submit" class="au2-primary">取得設定を保存</button></div>
+          <div class="au2-scheduling">
+            <strong>定期実行</strong>
+            <button type="button" data-action="schedule" aria-pressed="false">オフ</button>
+          </div>
+        </form>
+
+        <section class="au2-column" aria-labelledby="au2-candidates">
+          <div class="au2-progress-head au2-progress-head-with-action">
+            <h2 id="au2-candidates">配信投稿状況</h2>
+            <div class="au2-progress-host" data-progress-host="auto"></div>
+            <button type="button" data-action="check">今すぐ確認</button>
+          </div>
+          <div class="au2-candidate-list" role="region" aria-label="取得一覧" tabindex="0">
+            <table class="au2-table" role="grid" aria-label="配信投稿状況">
+              <thead><tr><th scope="col">配信タイトル</th><th scope="col">配信日時</th><th scope="col">状態</th></tr></thead>
+              <tbody></tbody>
+            </table>
+          </div>
+          <div class="au2-actions">
+            <button type="button" data-action="approve">取得範囲を確定</button>
+            <button type="button" data-action="open-vod">Twitchで開く</button>
+            <button type="button" data-action="open-video">YouTubeで開く</button>
+            <button type="button" data-action="open-comparison">比較を開く</button>
+          </div>
+          <div class="au2-result-details" data-auto-detail>
+            <p data-auto-status aria-live="polite"></p>
+            <p data-row-status></p>
+          </div>
+        </section>
+      </section>
+
+      <section class="au2-connection" data-panel="connection" id="au2-connection" aria-label="接続" hidden>
+        <div class="au2-columns">
+          <form class="au2-column" data-form="twitch">
+            <h2>Twitch API</h2>
+            <p data-connection="twitch">未接続</p>
+            <label class="au2-field">
+              <span class="au2-field-caption">Client ID</span>
+              <span class="au2-field-control"><input name="clientId" autocomplete="off" required /></span>
+            </label>
+            <label class="au2-field">
+              <span class="au2-field-caption">Client Secret</span>
+              <span class="au2-field-control"><input name="clientSecret" type="password" autocomplete="off" required /></span>
+            </label>
+            <div class="au2-actions">
+              <button type="submit" class="au2-primary" data-needs-action>Twitchに接続</button>
+              <button type="button" data-action="twitch-console">開発者コンソール</button>
+            </div>
+          </form>
+          <div class="au2-column">
+            <h2>YouTubeの投稿先</h2>
+            <p data-connection="youtube">未接続</p>
+            <p>YouTube Data APIを有効にして、OAuth JSONを選びます。</p>
+            <div class="au2-actions">
+              <button type="button" class="au2-primary" data-action="oauth">OAuth JSONを選んで接続…</button>
+              <button type="button" data-action="google-console">Google Cloud</button>
+            </div>
+            <div class="au2-actions">
+              <button type="button" data-action="reconnect">再接続</button>
+              <button type="button" data-action="disconnect">接続を解除</button>
+              <button type="button" data-action="destination">投稿先を確認</button>
+              <button type="button" data-action="cancel-oauth" disabled>承認待ちを取り消す</button>
+            </div>
+          </div>
+        </div>
+        <section class="au2-environment" aria-labelledby="au2-tools">
+          <div class="au2-progress-head">
+            <h2 id="au2-tools">動作環境</h2>
+            <div class="au2-progress-host" data-progress-host="environment"></div>
+          </div>
+          <p data-tools aria-live="polite">確認中…</p>
+          <div class="au2-actions">
+            <button type="button" class="au2-primary" data-action="install" data-needs-action>不足ツールを一括導入</button>
+            <button type="button" data-action="open-folder">データフォルダーを開く</button>
+            <button type="button" data-action="check-environment">再確認</button>
+          </div>
+          <dl class="au2-tool-list" aria-label="ツールの一覧">
+            <div><dt>Node.js</dt><dd data-tool="node">—</dd></div>
+            <div><dt>FFmpeg・ffprobe</dt><dd data-tool="ffmpeg">—</dd></div>
+            <div><dt>yt-dlp</dt><dd data-tool="ytDlp">—</dd></div>
+            <div><dt>Silero</dt><dd data-tool="silero">—</dd></div>
+          </dl>
+        </section>
+      </section>
+    </div>
+    <footer class="au2-footer">
+      <span class="au2-footer-status" aria-live="polite">設定を読み込み中…</span>
+      <div class="au2-runner-home" aria-hidden="true">
+        <canvas class="au2-runner" width="40" height="43" aria-hidden="true"></canvas>
+      </div>
+    </footer>
+    <dialog aria-labelledby="au2-dialog-title">
+      <h2 id="au2-dialog-title"></h2>
+      <p data-dialog-text></p>
+      <form class="au2-actions" method="dialog">
+        <button type="submit" value="confirm" data-dialog-confirm>確定</button>
+        <button type="submit" value="cancel" autofocus data-dialog-cancel>閉じる</button>
+      </form>
+    </dialog>
+  </div>
+</div>
+</body>
+</html>

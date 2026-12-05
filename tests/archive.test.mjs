@@ -1,0 +1,626 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { checkArchives, postArchiveUrl, publicState, runScheduledSources } from '../src/archive-run.mjs';
+import { downloadArchive, inspectArchive, parseArchiveUrl } from '../src/archive-source.mjs';
+import { AppError, firstSourceId, hasApprovedScope, makeStore, matchesPreview, saveSourceDraft, scopeOf, sourceSettings, withSource } from '../src/app-store.mjs';
+import { listVods } from '../src/twitch.mjs';
+import { connectYouTube, listYouTubeArchives, uploadVideo } from '../src/youtube.mjs';
+import { parseYouTubeChannel } from '../src/youtube-channel.mjs';
+import { cleanupPostedArchives } from '../src/archive-cleanup.mjs';
+
+const video = (id, fields = {}) => ({ id, stream_id: `stream-${id}`, title: '雑談 その日', type: 'archive', viewable: 'public',
+  created_at: new Date(Date.now() - 3600000).toISOString(), ...fields });
+const destination = { id: 'destination', uploads: 'playlist' };
+const session = 'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=mock';
+const videoId = 'aBcDeF01234';
+const cipher = async (mode, text) => mode === 'protect' ? Buffer.from(text).toString('base64') : Buffer.from(text, 'base64').toString();
+const noBody = (status, headers) => new Response(null, { status, headers });
+
+async function scratch(t) {
+  const path = await mkdtemp(join(tmpdir(), 'archive-test-'));
+  t.after(() => rm(path, { recursive: true, force: true }));
+  return path;
+}
+
+test('Twitch preview paginates and filters by time, title, type, visibility and active stream', async () => {
+  const helix = async (endpoint, params) => {
+    if (endpoint === 'users') return { data: [{ id: 'source' }] };
+    if (endpoint === 'streams') return { data: [{ id: 'stream-21' }] };
+    if (params.after) return { data: [video('30', { created_at: '2000-01-01T00:00:00Z' })], pagination: {} };
+    return { data: [video('20'), video('21'), video('22', { viewable: 'private' }), video('23', { title: 'ゲーム' }),
+      video('24', { type: 'highlight' }), video('25', { stream_id: null })], pagination: { cursor: 'next' } };
+  };
+  const result = await listVods(helix, { channel: 'source', keywords: '雑談、歌枠' }, new Date(Date.now() - 86400000).toISOString());
+  assert.deepEqual(result.videos.map(({ id }) => id), ['20']);
+  assert.equal(result.unverifiedCategories, 0);
+});
+
+test('category and title are alternatives and category lookups skip irrelevant or already verified VODs', async () => {
+  const inspected = [];
+  const helix = async (endpoint) => ({ data: endpoint === 'users' ? [{ id: 'source' }] : endpoint === 'streams' ? [{ id: 'stream-25' }] : [
+    video('20', { title: '歌枠' }), video('21', { title: '今夜の配信' }), video('22', { title: 'ざつだんゲーム' }),
+    video('23', { title: '猫の話' }), video('24', { title: 'カテゴリー未確認' }), video('25', { title: '配信中' }),
+    video('26', { title: '投稿済み' })
+  ] });
+  const categoryCache = { 23: ['Just Chatting'] };
+  const options = { categoryCache, skip: (id) => id === '26', async inspectCategories(id, channel) {
+    assert.equal(channel, 'source');
+    inspected.push(id);
+    if (id === '24') throw new AppError('temporary failure');
+    return id === '21' ? ['Just Chatting', 'Music'] : ['Just Chatting Extra'];
+  } };
+  const result = await listVods(helix, { channel: 'source', keywords: '歌枠', categories: '雑談' },
+    new Date(Date.now() - 86400000).toISOString(), options);
+  assert.deepEqual(result.videos.map(({ id, matchedBy }) => [id, matchedBy]), [['20', 'title'], ['21', 'category'], ['23', 'category']]);
+  assert.deepEqual(inspected, ['21', '22', '24']);
+  assert.deepEqual(categoryCache['21'], ['Just Chatting', 'Music']);
+  assert.equal(result.unverifiedCategories, 1);
+});
+
+test('a category-only filter is valid and title-only approvals keep their existing scope key', () => {
+  const legacy = { channel: 'source', keywords: '雑談', days: 1, time: '20:00' };
+  const titleOnly = sourceSettings(legacy, legacy);
+  assert.equal(scopeOf(titleOnly), JSON.stringify(['source', '雑談', 1]));
+  const categoryOnly = sourceSettings({ ...legacy, keywords: '', categories: ' Just Chatting、 Music ' }, legacy);
+  assert.equal(categoryOnly.categories, 'Just Chatting、Music');
+  assert.notEqual(scopeOf(categoryOnly), scopeOf(titleOnly));
+  assert.throws(() => sourceSettings({ ...legacy, keywords: '' }, legacy), /カテゴリーを入力/);
+});
+
+test('first check previews only, then retries from the edited file and never reposts the VOD ID', async (t) => {
+  const store = makeStore(await scratch(t), cipher);
+  await store.saveSettings({ channel: 'source', keywords: '', categories: 'Just Chatting', rights: false });
+  const settings = await store.settings();
+  assert.equal(Object.hasOwn(settings, 'rights'), false);
+  const counts = { categories: 0, downloads: 0, edits: 0, uploads: 0 };
+  const dependencies = {
+    twitch: async () => async (endpoint) => ({ data: endpoint === 'users' ? [{ id: 'source' }] : endpoint === 'videos' ? [video('10', { title: '今夜の配信' })] : [] }),
+    inspectCategories: async () => { counts.categories++; return ['Just Chatting']; },
+    youtube: async () => ({ channel: destination }),
+    download: async (_job, root) => {
+      counts.downloads++;
+      const path = join(root, 'original.mp4');
+      await writeFile(path, 'mock media');
+      return path;
+    },
+    cut: async (_input, directory) => {
+      counts.edits++;
+      await mkdir(directory, { recursive: true });
+      const media = join(directory, 'trimmed.mp4');
+      await writeFile(media, 'edited media');
+      return { media, cuts: 1 };
+    },
+    upload: async () => {
+      if (++counts.uploads === 1) throw new AppError('mock upload failure');
+      return videoId;
+    }
+  };
+  assert.deepEqual(await checkArchives(store, 'manual', dependencies), { preview: true });
+  const { sourceStates, jobs } = await store.state();
+  const { preview } = sourceStates[firstSourceId];
+  assert.deepEqual(preview.videos.map(({ id }) => id), ['10']);
+  assert.deepEqual(jobs, {});
+  assert.deepEqual(counts, { categories: 1, downloads: 0, edits: 0, uploads: 0 });
+  const [source] = settings.sources;
+  await store.saveSettings(withSource(settings, { ...source, auto: true, scope: { key: scopeOf(source), cutoff: preview.cutoff } }));
+  assert.deepEqual(await checkArchives(store, 'scheduled', dependencies), { posted: 0, failed: 1 });
+  assert.equal((await store.state()).jobs['10'].error, 'mock upload failure');
+  assert.deepEqual(await checkArchives(store, 'manual', dependencies), { posted: 1, failed: 0 });
+  assert.deepEqual(await checkArchives(store, 'scheduled', dependencies), { posted: 0, failed: 0 });
+  assert.deepEqual(counts, { categories: 1, downloads: 1, edits: 1, uploads: 2 });
+  assert.equal((await store.state()).jobs['10'].videoId, videoId);
+  assert.equal(await readFile(join(store.root, 'original.mp4'), 'utf8'), 'mock media');
+});
+
+test('legacy scope, preview, run, edit settings and completed schedule slot are carried into the first source', async (t) => {
+  const root = await scratch(t);
+  const source = { channel: 'original', keywords: '雑談', categories: '', days: 1, time: '21:30', auto: true, autoSince: '2026-01-01T00:00:00Z' };
+  const cutoff = '2026-02-22T00:00:00Z';
+  const scope = { key: scopeOf(source), cutoff };
+  const preview = { scope: scope.key, cutoff, checkedAt: '2026-02-23T00:00:00Z', videos: [] };
+  const run = { stage: 'done', finishedAt: preview.checkedAt };
+  const lastScheduledSlot = '2026-02-23T12:00:00.000Z';
+  const settingsJson = JSON.stringify({ ...source, scope, edit: { noiseDb: -40 }, rights: false });
+  await writeFile(join(root, 'settings.json'), settingsJson);
+  await writeFile(join(root, 'state.json'), JSON.stringify({ jobs: {}, preview, run, lastScheduledSlot }));
+  const store = makeStore(root, cipher);
+  const settings = await store.settings();
+  assert.deepEqual(settings.sources, [{ ...source, id: firstSourceId, platform: 'twitch', scope }]);
+  assert.equal(settings.edit.noiseDb, -40);
+  assert.equal(settings.edit.detector, 'volume');
+  assert.equal(await readFile(join(root, 'settings.json'), 'utf8'), settingsJson);
+  const state = await store.state();
+  assert.deepEqual(state.sourceStates[firstSourceId], { preview, run: { ...run, sourceId: firstSourceId }, lastScheduledSlot });
+  const edited = saveSourceDraft(settings, { ...source, sourceId: firstSourceId, time: '22:10' }, new Date('2026-02-23T15:00:00Z'));
+  assert.equal(edited.auto, true);
+  assert.equal(edited.autoSince, '2026-02-23T15:00:00.000Z');
+  assert.deepEqual(edited.scope, scope);
+  const changed = saveSourceDraft(settings, { ...source, sourceId: firstSourceId, keywords: 'ゲーム' });
+  assert.equal(changed.auto, false);
+  assert.equal(changed.scope, null);
+  const reverted = saveSourceDraft(withSource(settings, changed), { ...source, sourceId: firstSourceId });
+  assert.equal(matchesPreview(reverted, preview), false);
+});
+
+const youtubeSourceId = 'UCabcdEFG_12345678901234';
+const youtubeOtherId = 'UCabcdEFG_12345678900000';
+const sourceVideoId = 'YTlive01234';
+
+test('YouTube source accepts channel identifiers without changing IDs or accepting video URLs', () => {
+  assert.deepEqual(parseYouTubeChannel('https://www.youtube.com/@配信ABC/streams?view=2'), {
+    value: '@配信abc', query: { forHandle: '@配信abc' }
+  });
+  assert.deepEqual(parseYouTubeChannel(`youtube.com/channel/${youtubeSourceId}/videos`), {
+    value: youtubeSourceId, query: { id: youtubeSourceId }
+  });
+  assert.deepEqual(parseYouTubeChannel('https://www.youtube.com/user/OldName'), {
+    value: 'https://www.youtube.com/user/OldName', query: { forUsername: 'OldName' }
+  });
+  for (const input of ['https://example.com/@archive', `https://youtu.be/${sourceVideoId}`, 'https://www.youtube.com/@feed/%2fwatch']) {
+    assert.equal(parseYouTubeChannel(input), null);
+  }
+  const original = { platform: 'twitch', channel: 'source', categories: 'Just Chatting', days: 1, time: '20:00' };
+  const source = sourceSettings({ ...original, platform: 'youtube', channel: '@配信ABC', keywords: '' }, original);
+  assert.equal(source.channel, '@配信abc');
+  assert.equal(source.categories, '');
+  assert.notEqual(scopeOf(source), scopeOf(original));
+  assert.equal(hasApprovedScope({ ...source, scope: { key: scopeOf(source) } }), false);
+});
+
+test('YouTube discovery paginates and includes only matching public completed streams in range', async () => {
+  const from = '2026-12-01T00:00:00Z';
+  const live = { actualStartTime: '2026-12-02T12:00:00Z', actualEndTime: '2026-12-02T14:00:00Z' };
+  const entry = (id, title = 'ゲーム配信') => ({ id, snippet: { title, channelId: youtubeSourceId, liveBroadcastContent: 'none' },
+    status: { privacyStatus: 'public', uploadStatus: 'processed' }, liveStreamingDetails: live });
+  const ids = ['PLAIN000001', 'UPCOMING001', 'ISLIVE00001', 'PRIVATE0001', 'OTHER000001', 'OLDLIVE0001', 'POSTED00001',
+    'TITLE000001', 'PROCESS0001', 'UNLIST00001', sourceVideoId];
+  const records = [
+    { ...entry(ids[0]), liveStreamingDetails: undefined },
+    { ...entry(ids[1]), liveStreamingDetails: { scheduledStartTime: '2026-12-03T00:00:00Z' } },
+    { ...entry(ids[2]), liveStreamingDetails: { actualStartTime: live.actualStartTime } },
+    { ...entry(ids[3]), status: { privacyStatus: 'private' } },
+    { ...entry(ids[4]), snippet: { title: 'ゲーム配信', channelId: youtubeOtherId } },
+    { ...entry(ids[5]), liveStreamingDetails: { ...live, actualStartTime: '2026-11-30T00:00:00Z' } },
+    entry(ids[6]), entry(ids[7], '歌枠'),
+    { ...entry(ids[8]), status: { privacyStatus: 'public', uploadStatus: 'uploaded' } },
+    { ...entry(ids[9]), status: { privacyStatus: 'unlisted' } }, entry(sourceVideoId, 'ゲーム 配信')
+  ];
+  const pages = [];
+  const client = { async get(href) {
+    const { pathname, searchParams } = new URL(href);
+    if (pathname.endsWith('/channels')) {
+      assert.equal(searchParams.get('forHandle'), '@配信');
+      return { items: [{ id: youtubeSourceId, snippet: { title: '取得元名' }, contentDetails: { relatedPlaylists: { uploads: 'playlist' } } }] };
+    }
+    if (pathname.endsWith('/playlistItems')) {
+      const next = searchParams.has('pageToken');
+      pages.push(next);
+      return { ...(next ? {} : { nextPageToken: 'next' }), items: (next ? [sourceVideoId, ids[0]] : ids.slice(0, -1))
+        .map(videoId => ({ contentDetails: { videoId } })) };
+    }
+    assert.ok(pathname.endsWith('/videos'));
+    const batch = searchParams.get('id').split(',');
+    assert.ok(!batch.includes(ids[6]));
+    return { items: records.filter(record => batch.includes(record.id)) };
+  } };
+  const result = await listYouTubeArchives(client, { channel: '@配信', keywords: 'ゲーム' }, from, { skip: id => id === `youtube-${ids[6]}` });
+  assert.deepEqual(pages, [false, true]);
+  assert.equal(result.channelTitle, '取得元名');
+  assert.deepEqual(result.videos.map(video => [video.id, video.createdAt, video.matchedBy]), [[`youtube-${sourceVideoId}`, live.actualStartTime, 'title']]);
+});
+
+test('YouTube automatic acquisition pins the approved channel and shares VOD history with URL posting', async (t) => {
+  const store = makeStore(await scratch(t), cipher);
+  const settings = await store.settings();
+  const source = saveSourceDraft(settings, { sourceId: 'new', platform: 'youtube', channel: '@given', keywords: '', days: 1, time: '21:00' });
+  await store.saveSettings(withSource(settings, source));
+  await store.setAccount('youtube', { channel: destination }, { refreshToken: 'mock' });
+  const started = new Date(Date.now() - 3600000).toISOString();
+  const lookups = [];
+  const uploads = [];
+  const jobKey = `youtube-${sourceVideoId}`;
+  const deps = { sourceId: source.id, twitch: () => assert.fail('YouTube must not require Twitch'),
+    youtube: async () => ({ channel: destination, async get(href) {
+      const { pathname, searchParams } = new URL(href);
+      if (pathname.endsWith('/channels')) {
+        lookups.push(searchParams.get('id') ?? searchParams.get('forHandle'));
+        return { items: [{ id: youtubeSourceId, contentDetails: { relatedPlaylists: { uploads: 'uploads' } } }] };
+      }
+      if (pathname.endsWith('/playlistItems')) return { items: [{ contentDetails: { videoId: sourceVideoId } }] };
+      return { items: [{ id: sourceVideoId, snippet: { title: '配信アーカイブ', channelId: youtubeSourceId }, status: { privacyStatus: 'public' },
+        liveStreamingDetails: { actualStartTime: started, actualEndTime: new Date().toISOString() } }] };
+    } }),
+    download: async (job) => { assert.equal(job.channelId, youtubeSourceId); return join(store.root, 'download.mp4'); },
+    cut: async () => ({ media: join(store.root, 'trimmed.mp4') }),
+    upload: async (client, job) => { assert.equal(client.channel.id, destination.id); uploads.push(job.id); return videoId; }
+  };
+  assert.deepEqual(await checkArchives(store, 'manual', deps), { preview: true });
+  const { preview } = (await store.state()).sourceStates[source.id];
+  assert.equal(matchesPreview(source, preview), true);
+  assert.equal(preview.videos[0].matchedBy, 'all');
+  assert.deepEqual(uploads, []);
+
+  const approved = { ...source, auto: true, scope: { key: preview.scope, cutoff: preview.cutoff, channelId: preview.channelId } };
+  await store.saveSettings(withSource(await store.settings(), approved));
+  assert.deepEqual(await checkArchives(store, 'manual', { ...deps, previewOnly: true }), { skipped: true });
+  assert.deepEqual(uploads, []);
+  assert.deepEqual(await checkArchives(store, 'scheduled', deps), { posted: 1, failed: 0 });
+  assert.deepEqual(await checkArchives(store, 'manual', deps), { posted: 0, failed: 0 });
+  await postArchiveUrl(store, { url: `https://youtu.be/${sourceVideoId}`, channelId: destination.id, edit: settings.edit }, {
+    youtube: () => assert.fail('already posted by the automatic workflow')
+  });
+  assert.deepEqual(lookups, ['@given', youtubeSourceId, youtubeSourceId]);
+  assert.deepEqual(uploads, [jobKey]);
+  assert.equal(publicState(await store.state()).urlJob.id, jobKey);
+});
+
+test('a YouTube download verifies the immutable source channel ID before processing', async () => {
+  const source = parseArchiveUrl(`https://youtu.be/${sourceVideoId}`);
+  const run = async () => ({ code: 0, stdout: JSON.stringify({ id: sourceVideoId, uploader_id: '@name-can-change', channel_id: youtubeSourceId,
+    live_status: 'was_live', is_live: false, availability: 'public' }) });
+  assert.equal((await inspectArchive(source, youtubeSourceId, run)).channel_id, youtubeSourceId);
+  await assert.rejects(inspectArchive(source, youtubeOtherId, run), /配信が終了し/);
+});
+
+test('two source previews stay independent and overlapping filters post a VOD once', async (t) => {
+  const store = makeStore(await scratch(t), cipher);
+  const settings = await store.settings();
+  const [original] = settings.sources;
+  const first = { ...original, channel: 'source' };
+  const second = saveSourceDraft(settings, { ...first, sourceId: 'new', keywords: '配信', time: '22:00' });
+  await store.saveSettings(withSource(withSource(settings, first), second));
+  let uploads = 0;
+  const deps = {
+    twitch: async () => async (endpoint) => ({ data: endpoint === 'users' ? [{ id: 'source' }] : endpoint === 'videos' ? [
+      video('50', { title: '雑談配信' }), video('51', { title: '配信の記録' })] : [] }),
+    youtube: async () => ({ channel: destination }),
+    download: async () => join(store.root, 'original.mp4'),
+    cut: async () => ({ media: join(store.root, 'trimmed.mp4') }),
+    upload: async () => { uploads++; return videoId; }
+  };
+  for (const source of [first, second]) await checkArchives(store, 'manual', { ...deps, sourceId: source.id });
+  const { sourceStates, jobs } = await store.state();
+  assert.deepEqual(sourceStates[first.id].preview.videos.map((entry) => entry.id), ['50']);
+  assert.deepEqual(sourceStates[second.id].preview.videos.map((entry) => entry.id), ['50', '51']);
+  assert.deepEqual(jobs, {});
+  const approved = await store.settings();
+  await store.saveSettings({ ...approved, sources: [first, second].map((source) => ({ ...source,
+    scope: { key: scopeOf(source), cutoff: sourceStates[source.id].preview.cutoff } })) });
+  await checkArchives(store, 'manual', { ...deps, sourceId: first.id });
+  await checkArchives(store, 'manual', { ...deps, sourceId: second.id });
+  assert.equal(uploads, 2);
+  assert.deepEqual(Object.keys((await store.state()).jobs), ['50', '51']);
+});
+
+test('a scheduled source that fails does not consume its slot or block a source whose time arrives during the run', async (t) => {
+  const store = makeStore(await scratch(t), cipher);
+  const settings = await store.settings();
+  const base = { ...settings.sources[0], channel: 'source', auto: true, autoSince: new Date(2026, 1, 21, 0, 0).toISOString() };
+  const sources = [{ ...base, id: 'early', time: '19:00' }, { ...base, id: 'late', time: '20:00' }, { ...base, id: 'off', auto: false }];
+  await store.saveSettings({ ...settings, sources });
+  await store.saveState({ ...await store.state(), sourceStates: {
+    late: { lastScheduledSlot: new Date(2026, 1, 21, 20, 0).toISOString() }
+  } });
+  let now = new Date(2026, 1, 22, 19, 1);
+  const starts = [];
+  const checks = { clock: () => now, async check(_store, mode, { sourceId }) {
+    assert.equal(mode, 'scheduled');
+    starts.push(sourceId);
+    if (sourceId === 'early' && starts.length === 1) {
+      now = new Date(2026, 1, 22, 20, 2);
+      throw new AppError('offline');
+    }
+    return { posted: 1 };
+  } };
+  await assert.rejects(runScheduledSources(store, checks), /1件の取得設定/);
+  assert.deepEqual(starts, ['early', 'late']);
+  assert.equal((await store.state()).sourceStates.early?.lastScheduledSlot, undefined);
+  assert.deepEqual(await runScheduledSources(store, checks), { posted: 1 });
+  assert.deepEqual(await runScheduledSources(store, checks), { skipped: true });
+  assert.deepEqual(starts, ['early', 'late', 'early']);
+});
+
+test('final upload response can be lost without starting a second upload', async (t) => {
+  const path = join(await scratch(t), 'edit.mp4');
+  await writeFile(path, Buffer.alloc(32));
+  const job = { id: '123', title: '模擬配信', edit: { media: path } };
+  let saved;
+  let requests = 0;
+  const persist = async () => { saved = structuredClone(job.upload); };
+  const client = {
+    channel: destination,
+    async call(url, options) {
+      switch (++requests) {
+        case 1:
+          assert.equal(options.method, 'POST');
+          assert.equal(JSON.parse(options.body).status.privacyStatus, 'private');
+          return noBody(200, { location: session });
+        case 2:
+          assert.equal(url, session);
+          assert.equal(options.headers['Content-Range'], 'bytes 0-31/32');
+          assert.equal(saved.mayHaveCompleted, true);
+          assert.notEqual(saved.session, session);
+          throw new AppError('connection lost');
+        case 3:
+          assert.equal(url, session);
+          assert.equal(options.headers['Content-Range'], 'bytes */32');
+          return Response.json({ id: videoId });
+        default: assert.fail('extra request');
+      }
+    }
+  };
+  await assert.rejects(uploadVideo(client, job, cipher, persist), /connection lost/);
+  const restartedJob = { ...job, upload: saved };
+  assert.equal(await uploadVideo(client, restartedJob, cipher, persist), videoId);
+  assert.equal(requests, 3);
+});
+
+test('upload progress starts at the byte position acknowledged by YouTube on resume', async (t) => {
+  const media = join(await scratch(t), 'edit.mp4');
+  await writeFile(media, Buffer.alloc(32));
+  const job = { edit: { media }, upload: { channelId: destination.id, size: 32, session: await cipher('protect', session) } };
+  const progress = [];
+  const client = { channel: destination, async call(_url, { headers }) {
+    if (headers['Content-Range'] === 'bytes */32') return noBody(308, { range: 'bytes=0-15' });
+    assert.equal(headers['Content-Range'], 'bytes 16-31/32');
+    return Response.json({ id: videoId });
+  } };
+  assert.equal(await uploadVideo(client, job, cipher, async () => {}, (value) => progress.push(value)), videoId);
+  assert.deepEqual(progress, [50]);
+});
+
+test('an expired final upload stays blocked until the upload marker is visible', async () => {
+  const job = { id: '123', title: '模擬配信', upload: { channelId: destination.id, size: 32,
+    session: await cipher('protect', session), mayHaveCompleted: true } };
+  let visible = false;
+  const client = {
+    channel: destination,
+    async call(url, options) {
+      assert.equal(url, session);
+      assert.equal(options.headers['Content-Range'], 'bytes */32');
+      return noBody(404);
+    },
+    async get() {
+      return { items: visible ? [{ snippet: { description: '\nArchive-Uploader Twitch VOD 123', resourceId: { videoId } } }] : [] };
+    }
+  };
+  const persist = () => assert.fail('an unknown final request must not start a new upload');
+  await assert.rejects(uploadVideo(client, job, cipher, persist), /確認待ち/);
+  visible = true;
+  assert.equal(await uploadVideo(client, job, cipher, persist), videoId);
+});
+
+test('closing the Google page can be cancelled and a new authorization can start', { timeout: 3000 }, async () => {
+  const existing = { client: { client_id: 'mock.apps.googleusercontent.com', client_secret: 'mock' } };
+  const states = [];
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const reason = new AppError('Cancelled from the Windows app');
+    const connection = connectYouTube(null, existing, {
+      signal: controller.signal,
+      fetcher: () => assert.fail('a cancelled authorization must not request tokens'),
+      openBrowser(url) {
+        const query = new URL(url).searchParams;
+        assert.match(query.get('redirect_uri'), /^http:\/\/127\.0\.0\.1:\d+\/oauth$/);
+        states.push(query.get('state'));
+        setImmediate(() => controller.abort(reason));
+      }
+    });
+    await assert.rejects(connection, (error) => error === reason);
+  }
+
+  assert.notEqual(states[0], states[1]);
+});
+
+test('archive URLs select one canonical YouTube or Twitch video', () => {
+  const youtube = { platform: 'youtube', id: videoId, url: `https://www.youtube.com/watch?v=${videoId}` };
+  for (const url of [` https://youtu.be/${videoId}?t=30 `, `https://youtube.com/live/${videoId}?si=share`,
+    `https://m.youtube.com/watch?v=${videoId}&list=playlist`]) {
+    assert.deepEqual(parseArchiveUrl(url), youtube);
+  }
+  assert.deepEqual(parseArchiveUrl('https://m.twitch.tv/videos/0123?t=1m'),
+    { platform: 'twitch', id: '123', url: 'https://www.twitch.tv/videos/123' });
+  for (const url of ['https://youtube.com/@channel/live', 'https://youtube.com/playlist?list=playlist',
+    `https://youtube.com.invalid/watch?v=${videoId}`, `https://youtube.com@invalid.example/watch?v=${videoId}`,
+    `file://youtube.com/watch?v=${videoId}`, 'https://clips.twitch.tv/clip']) {
+    assert.throws(() => parseArchiveUrl(url), AppError);
+  }
+});
+
+test('URL downloading checks archive metadata and reuses a complete download for either service', async (t) => {
+  const root = await scratch(t);
+  for (const [url, id] of [[`https://youtu.be/${videoId}`, `youtube-${videoId}`], ['https://www.twitch.tv/videos/123', '123']]) {
+    const source = parseArchiveUrl(url);
+    const job = { id, source };
+    const metadata = { id: source.platform === 'twitch' ? 'v123' : videoId, title: 'アーカイブ', live_status: 'is_live', is_live: true };
+    let downloads = 0;
+    const save = () => assert.equal(job.title, metadata.title);
+    const run = async (exe, args) => {
+      assert.equal(exe, 'yt-dlp.exe');
+      assert.deepEqual(args.slice(-2), ['--', source.url]);
+      assert.ok(args.includes('--no-cookies-from-browser'));
+      if (args.includes('--dump-single-json')) return { code: 0, stdout: JSON.stringify(metadata) };
+      downloads++;
+      const path = join(args[args.indexOf('--paths') + 1], 'download.mp4');
+      await writeFile(path, 'downloaded media');
+      return { code: 0, stdout: path };
+    };
+    await assert.rejects(downloadArchive(job, root, save, run), /配信が終了/);
+    Object.assign(metadata, { live_status: 'was_live', is_live: false });
+    const path = await downloadArchive(job, root, save, run);
+    assert.equal(await readFile(path, 'utf8'), 'downloaded media');
+    assert.equal(await downloadArchive(job, root, save, run), path);
+    assert.equal(downloads, 1);
+  }
+});
+
+test('an interrupted YouTube download keeps its partial file and reports the cause without exposing the tool output', async (t) => {
+  const root = await scratch(t);
+  const source = parseArchiveUrl(`https://youtu.be/${videoId}`);
+  const job = { id: `youtube-${source.id}`, source };
+  const metadata = { id: source.id, live_status: 'was_live', is_live: false };
+  const directory = join(root, 'media', job.id);
+  await mkdir(directory, { recursive: true });
+  const partial = join(directory, 'download.f399.mp4.part');
+  await writeFile(partial, 'partial video');
+
+  for (const [stderr, expected] of [
+    ['ERROR: connection reset by peer', /YouTubeとの通信に失敗/],
+    ['ERROR: HTTP Error 403: https://media.invalid/?signature=secret', /HTTP 403.*yt-dlpを最新版に更新/],
+    ['ERROR: [Errno 28] No space left on device', /空き容量がありません/],
+    ['ERROR: unexpected problem', /ダウンロードが途中で止まりました/]
+  ]) {
+    await assert.rejects(downloadArchive(job, root, null, async (_exe, args) => {
+      if (args.includes('--dump-single-json')) return { code: 0, stdout: JSON.stringify(metadata) };
+      assert.ok(args.includes('http:exp=1:8'));
+      assert.ok(args.includes('fragment:exp=1:8'));
+      return { code: 1, stderr };
+    }), (error) => expected.test(error.message) && !error.message.includes('signature=secret'));
+    assert.equal(await readFile(partial, 'utf8'), 'partial video');
+  }
+});
+
+test('URL posting uses the chosen settings and channel, and resumes without a second upload', async (t) => {
+  const store = makeStore(await scratch(t), cipher);
+  await store.setAccount('youtube', { channel: destination }, { refreshToken: 'mock' });
+  const input = { url: `https://youtu.be/${videoId}?t=15`, channelId: destination.id,
+    edit: { ...(await store.settings()).edit, minSilence: 8 } };
+  let downloads = 0;
+  let cuts = 0;
+  let requests = 0;
+  const client = { channel: destination, async call(url, options) {
+    requests++;
+    if (options.method === 'POST') {
+      const body = JSON.parse(options.body);
+      assert.equal(body.status.privacyStatus, 'private');
+      assert.equal(body.snippet.description, `https://www.youtube.com/watch?v=${videoId}\n\nArchive-Uploader YouTube Archive ${videoId}`);
+      return noBody(200, { location: session });
+    }
+    assert.equal(url, session);
+    if (options.headers['Content-Range'] === 'bytes */32') return Response.json({ id: 'TestVid0123' });
+    throw new AppError('connection lost');
+  } };
+  const dependencies = { youtube: async () => client,
+    download: async (job) => {
+      downloads++;
+      assert.equal(job.source.id, videoId);
+      const path = join(store.root, 'original.mp4');
+      await writeFile(path, 'mock media');
+      return path;
+    },
+    cut: async (_original, directory, edit) => {
+      cuts++;
+      assert.equal(edit.minSilence, 8);
+      await mkdir(directory, { recursive: true });
+      const media = join(directory, 'trimmed.mp4');
+      await writeFile(media, Buffer.alloc(32));
+      return { media };
+    }
+  };
+  await assert.rejects(postArchiveUrl(store, { ...input, channelId: 'previous' }, dependencies), /投稿先が変更/);
+  await postArchiveUrl(store, input, dependencies);
+  assert.equal(publicState(await store.state()).urlJob.error, 'connection lost');
+  const resumed = { ...input, url: `https://www.youtube.com/live/${videoId}` };
+  await postArchiveUrl(store, resumed, dependencies);
+  await postArchiveUrl(store, input, dependencies);
+  const state = publicState(await store.state());
+  assert.equal(state.urlJob.videoId, 'TestVid0123');
+  assert.deepEqual(state.jobs, []);
+  assert.equal(state.run, null);
+  assert.deepEqual([downloads, cuts, requests], [1, 1, 3]);
+});
+
+test('manually submitting an already posted Twitch archive reuses the scheduled result', async (t) => {
+  const store = makeStore(await scratch(t), cipher);
+  await store.setAccount('youtube', { channel: destination }, { refreshToken: 'mock' });
+  const state = await store.state();
+  const createdAt = new Date().toISOString();
+  state.jobs['123'] = { id: '123', channel: 'source', title: '投稿済みのTwitch配信', createdAt, updatedAt: createdAt,
+    status: 'posted', videoId };
+  await store.saveState(state);
+  await postArchiveUrl(store, { url: 'https://twitch.tv/videos/123?t=2m', channelId: destination.id,
+    edit: (await store.settings()).edit }, { youtube: () => assert.fail('posted VOD should require no new upload') });
+  const { jobs, urlJob } = publicState(await store.state());
+  assert.equal(jobs.length, 1);
+  assert.equal(urlJob.videoId, videoId);
+  assert.equal(urlJob.source.url, 'https://www.twitch.tv/videos/123');
+});
+
+test('only confirmed YouTube posts release managed local videos and retain their posting history', async (t) => {
+  const store = makeStore(await scratch(t), cipher);
+  await store.setAccount('youtube', { channel: destination }, { refreshToken: 'mock' });
+  const id = `youtube-${videoId}`;
+  const archive = join(store.root, 'media', id);
+  const editFolder = join(archive, 'edits', 'original-cut-1');
+  const media = join(editFolder, 'trimmed.mp4');
+  const original = join(archive, 'original.mp4');
+  const report = join(editFolder, 'compare.html');
+  const userFile = join(store.root, 'user-original.mp4');
+  await mkdir(editFolder, { recursive: true });
+  await Promise.all([writeFile(original, 'source'), writeFile(media, 'edited'), writeFile(userFile, 'user file'),
+    writeFile(report, '<h1>Saved cuts</h1><div class="players"><video></video></div>')]);
+  const state = await store.state();
+  const postedAt = new Date().toISOString();
+  state.jobs[id] = { id, title: 'Archived stream', status: 'posted', postedAt, updatedAt: postedAt, videoId, original, edit: { media, report } };
+  state.jobs['123'] = { id: '123', status: 'posted', updatedAt: postedAt, videoId, original: userFile, edit: { media: userFile } };
+  state.urlJobId = id;
+  await store.saveState(state);
+  let uploadStatus = 'uploaded';
+  let owner = destination.id;
+  let queryError = new AppError('ネット接続を確認してください。');
+  const dependencies = { connect: async () => ({ channel: destination, get: async (url) => {
+    assert.equal(new URL(url).searchParams.get('id'), videoId);
+    if (queryError) throw queryError;
+    return { items: [{ id: videoId, snippet: { channelId: owner }, status: { uploadStatus } }] };
+  } }) };
+  await cleanupPostedArchives(store, dependencies);
+  assert.match(publicState(await store.state()).urlJob.cleanupError, /処理完了を確認できず.*ネット接続を確認/);
+  assert.equal(await readFile(original, 'utf8'), 'source');
+  queryError = undefined;
+  await cleanupPostedArchives(store, dependencies);
+  assert.equal(publicState(await store.state()).urlJob.cleanupError, undefined);
+  assert.equal(await readFile(original, 'utf8'), 'source');
+  uploadStatus = 'processed';
+  owner = 'different';
+  await cleanupPostedArchives(store, dependencies);
+  assert.equal(await readFile(media, 'utf8'), 'edited');
+  owner = destination.id;
+  await cleanupPostedArchives(store, dependencies);
+  await cleanupPostedArchives(store, dependencies);
+  const saved = (await store.state()).jobs[id];
+  assert.equal(saved.videoId, videoId);
+  assert.equal(saved.postedAt, postedAt);
+  assert.ok(saved.mediaRemovedAt);
+  await assert.rejects(readFile(original), { code: 'ENOENT' });
+  await assert.rejects(readFile(media), { code: 'ENOENT' });
+  assert.equal(await readFile(userFile, 'utf8'), 'user file');
+  assert.equal(await readFile(report, 'utf8'), '<h1>Saved cuts</h1>');
+});
+
+test('cleanup reports YouTube rejection and failed local cleanup with different recovery steps', async (t) => {
+  const store = makeStore(await scratch(t), cipher);
+  await store.setAccount('youtube', { channel: destination }, { refreshToken: 'mock' });
+  const rejectedPath = join(store.root, 'media', '123', 'original.mp4');
+  const blockedPath = join(store.root, 'media', '124', 'original.mp4');
+  await mkdir(join(store.root, 'media', '123'), { recursive: true });
+  await writeFile(rejectedPath, 'rejected upload');
+  await mkdir(blockedPath, { recursive: true });
+  const state = await store.state();
+  const updatedAt = new Date().toISOString();
+  state.jobs['123'] = { id: '123', title: 'Rejected upload', status: 'posted', updatedAt, videoId, original: rejectedPath };
+  state.jobs['124'] = { id: '124', title: 'Blocked cleanup', status: 'posted', updatedAt, videoId: 'CleanVid001', original: blockedPath };
+  await store.saveState(state);
+  await cleanupPostedArchives(store, { connect: async () => ({}), statuses: async () => new Map([[videoId, 'rejected'], ['CleanVid001', 'processed']]) });
+  const jobs = publicState(await store.state()).jobs;
+  const rejected = jobs.find((job) => job.id === '123');
+  const blocked = jobs.find((job) => job.id === '124');
+  assert.equal(rejected.processingFailed, true);
+  assert.match(rejected.cleanupError, /PC側の動画は残しています。YouTube Studioで/);
+  assert.equal(await readFile(rejectedPath, 'utf8'), 'rejected upload');
+  assert.equal(blocked.mediaRemovedAt, undefined);
+  assert.match(blocked.cleanupError, /投稿は完了.*次の確認時に再試行/);
+});

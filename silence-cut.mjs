@@ -2,17 +2,19 @@ import { spawn } from 'node:child_process';
 import { mkdir, realpath, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { basename, join, parse, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { findSpeechGaps } from './src/silero.mjs';
 import { buildReport, timecode } from './src/report.mjs';
 
 const projectDir = fileURLToPath(new URL('.', import.meta.url));
 const ticksPerSecond = 50;
+const defaultNoiseDb = -30;
 const inputFlags = ['-hide_banner', '-nostdin', '-copyts', '-start_at_zero'];
 const localInput = ['-protocol_whitelist', 'file,pipe'];
 
-function run(tool, args, { onStderr = () => {}, onStdout } = {}) {
-  const child = spawn(tool, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+function run(tool, args, { onStderr = () => {}, onStdout, env } = {}) {
+  const child = spawn(tool, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env });
   let errors = '';
   let output = '';
   child.stderr.setEncoding('utf8').on('data', (chunk) => {
@@ -121,7 +123,7 @@ function cutExpression(cuts, position, boundary, during, outside) {
   return timeRange(0, cuts.length);
 }
 
-async function render(input, output, filterFile, media, cuts) {
+async function render(input, output, filterFile, media, cuts, progress) {
   const seconds = (tick) => tick / ticksPerSecond;
   const selectVideo = cutExpression(cuts, 't', seconds, () => 0, () => 1);
   const selectAudio = cutExpression(cuts, 'n', (tick) => tick, () => 0, () => 1);
@@ -132,10 +134,18 @@ async function render(input, output, filterFile, media, cuts) {
     `[0:${media.audio.index}]${alignedAudio(48000, media.duration)},asetnsamples=n=960:p=0,aselect='${selectAudio}',asetpts=N/SR/TB[a]`
   ];
   await writeFile(filterFile, filters.join(';\n'), { flag: 'wx' });
-  await run('ffmpeg', [...inputFlags, '-loglevel', 'warning', '-stats_period', '15', ...localInput, '-i', input,
+  const outputSeconds = media.duration - cuts.reduce((total, cut) => total + (cut.to - cut.from), 0);
+  await run('ffmpeg', [...inputFlags, '-loglevel', 'warning', '-stats_period', progress ? '1' : '15',
+    ...(progress ? ['-progress', 'pipe:1', '-nostats'] : []), ...localInput, '-i', input,
     '-/filter_complex', filterFile, '-map', '[v]', '-map', '[a]', '-fps_mode', 'vfr', '-enc_time_base', '1:90000',
     '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
     '-map_metadata', '-1', '-map_chapters', '-1', '-movflags', '+faststart', '-n', output], {
+    onStdout: progress && (async (stream) => {
+      for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
+        const match = /^out_time_us=(\d+)$/.exec(line);
+        if (match) progress(Number(match[1]) / (outputSeconds * 10000));
+      }
+    }),
     onStderr: (chunk) => { if (process.stderr.isTTY) process.stderr.write(chunk); }
   });
 }
@@ -167,13 +177,14 @@ async function main() {
   const { values, positionals } = parseArgs({ allowPositionals: true, options: {
     help: { type: 'boolean', short: 'h' }, detector: { type: 'string' },
     'noise-db': { type: 'string' }, 'min-silence': { type: 'string' }, keep: { type: 'string' },
-    'speech-threshold': { type: 'string' }, 'output-dir': { type: 'string' }
+    'speech-threshold': { type: 'string' }, 'output-dir': { type: 'string' }, 'open-report': { type: 'boolean' },
+    json: { type: 'boolean' }
   } });
   if (values.help || process.argv.length === 2) {
     console.log('使い方: node silence-cut.mjs [設定] "動画ファイルのパス"\n' +
       '  --detector volume|silero (初期値 volume)\n' +
       '  --min-silence 秒 (3)  --keep 秒 (1)\n' +
-      '  --noise-db dB (-45、変更時は --noise-db=-50 の形式)\n' +
+      `  --noise-db dB (${defaultNoiseDb}、変更時は --noise-db=-35 の形式)\n` +
       '  --speech-threshold 確率 (0.35)  --output-dir 出力先');
     return;
   }
@@ -185,16 +196,21 @@ async function main() {
     throw new Error('--noise-db は volume 用、--speech-threshold は silero 用です。');
   }
   const options = {
-    detector, noiseDb: numberOption(values, 'noise-db', -45, -100, -1),
+    detector, noiseDb: numberOption(values, 'noise-db', defaultNoiseDb, -100, -1),
     minSilence: numberOption(values, 'min-silence', 3, 0.2, 600),
     keep: numberOption(values, 'keep', 1, 0.2, 600),
     speechThreshold: numberOption(values, 'speech-threshold', 0.35, 0.01, 0.99)
   };
   if (options.keep >= options.minSilence) throw new Error('--keep は --min-silence より短くしてください。');
-  const input = await realpath(resolve(positionals[0]));
+  const requested = resolve(positionals[0]);
+  const input = await realpath(requested).catch((error) => {
+    if (error.code === 'ENOENT') throw new Error(`指定した動画ファイルが見つかりません。\n${requested}`);
+    throw error;
+  });
   if (!(await stat(input)).isFile()) throw new Error('動画ファイルを1本指定してください。');
   const media = await probe(input);
-  console.log(`無言を検出中 (${detector})  ${basename(input)}  ${timecode(media.displayedDuration)}`);
+  const log = values.json ? console.error : console.log;
+  log(`無言を検出中 (${detector})  ${basename(input)}  ${timecode(media.displayedDuration)}`);
   const gaps = detector === 'silero'
     ? await findSpeechGaps((consume) => run('ffmpeg', [
       ...inputFlags, '-loglevel', 'error', ...localInput, '-i', input,
@@ -215,8 +231,9 @@ async function main() {
   let outputDuration = media.displayedDuration;
   try {
     if (cuts.length) {
-      console.log(`${cuts.length}箇所を短縮中…`);
-      await render(input, pendingOutput, filters, media, cuts);
+      log(`${cuts.length}箇所を短縮中…`);
+      const progress = values.json && ((percent) => console.error(`ARCHIVE_RENDER ${percent}`));
+      await render(input, pendingOutput, filters, media, cuts, progress);
       outputDuration = (await probe(pendingOutput)).displayedDuration;
       await unlink(filters);
       await rename(pendingOutput, output);
@@ -228,10 +245,22 @@ async function main() {
     await rmdir(dir).catch(() => {});
     throw error;
   }
-  if (unconfirmedSpeech) console.log('音声の判定全体が無言だったため、変更を見送りました。');
-  else if (cuts.length === 0) console.log('カット対象はありません。');
-  console.log(`${timecode(media.displayedDuration)} → ${timecode(outputDuration)}\n比較レポート  ${report}`);
-  if (cuts.length) console.log(`短縮した動画  ${output}`);
+  if (unconfirmedSpeech) log('音声の判定全体が無言だったため、変更を見送りました。');
+  else if (cuts.length === 0) log('カット対象はありません。');
+  log(`${timecode(media.displayedDuration)} → ${timecode(outputDuration)}\n比較レポート  ${report}`);
+  if (cuts.length) log(`短縮した動画  ${output}`);
+  if (values.json) console.log(JSON.stringify({ report, media: cuts.length ? output : input,
+    originalDuration: media.displayedDuration, outputDuration, cuts: cuts.length, unconfirmedSpeech }));
+  if (values['open-report']) {
+    const shell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    try {
+      await run(shell, ['-NoProfile', '-NonInteractive', '-Command', 'Invoke-Item -LiteralPath $env:ARCHIVE_UPLOADER_REPORT -ErrorAction Stop'], {
+        env: { ...process.env, ARCHIVE_UPLOADER_REPORT: report }
+      });
+    } catch (error) {
+      throw new Error(`比較レポートを自動で開けませんでした。上のパスから開いてください。\n${error.message}`);
+    }
+  }
 }
 
 main().catch((error) => {

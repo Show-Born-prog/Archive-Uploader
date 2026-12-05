@@ -1,19 +1,8 @@
 @echo off
-setlocal DisableDelayedExpansion
-chcp 65001 >nul
-if "%~1"=="" (
-  echo Drag one video file onto this .cmd file.
-  pause
-  exit /b 1
-)
-if not "%~2"=="" (
-  echo Choose one video file at a time.
-  pause
-  exit /b 1
-)
-node "%~dp0silence-cut.mjs" "%~f1"
-if errorlevel 1 (
-  pause
-  exit /b 1
-)
-pause
+setlocal EnableExtensions DisableDelayedExpansion
+set "ARCHIVE_UPLOADER_INPUT=%~f1"
+set "ARCHIVE_UPLOADER_EXTRA=%~2"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File "%~dp0src\launch-windows.ps1"
+set "launchExit=%ERRORLEVEL%"
+if not "%launchExit%"=="0" pause
+exit /b %launchExit%
