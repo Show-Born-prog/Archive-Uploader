@@ -64,7 +64,9 @@ Sileroは元音声と低域を抑えた音声の両方で発話を判定しま�
 
 動画と検出処理はPC内に留まります。書き出しは最初の映像トラック（カバー画像を除く）と最初の音声トラックをMP4（H.264/AAC）に変換します。
 
-## 同梱ライセンス
+## 同梱素材とライセンス
 
+- タブの猫は Last tick の素材を配色・調整したものです。 [32x32 Pixel kittens Cats](https://last-tick.itch.io/animated-pixel-kittens-cats-32x32)
+- 進捗表示のキャラクターとアニメーションは Xiao Su Zao Shui の素材をもとにしています。 [Cute pixel character sprite sheets](https://xiaosuzaoshui.itch.io/cute-pixel-character-sprite-sheets)
 - DotGothic16 と Silkscreen は SIL Open Font License 1.1 です。 [DotGothic16](src/ui/fonts/DotGothic16-OFL.txt) · [Silkscreen](src/ui/fonts/Silkscreen-OFL.txt)
 - WebView2 SDK 1.0.3537.50 の WinForms 用 DLL とローダーには Microsoft のライセンスと第三者の通知文を同梱しています。 [ライセンス](src/webview2/LICENSE.txt) · [通知文](src/webview2/NOTICE.txt)

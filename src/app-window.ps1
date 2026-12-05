@@ -49,22 +49,12 @@ function Send-View([string] $type, $data) {
     }
 }
 
-function Get-ApprovedArtwork {
-    # Read the original local artwork as data. The approved preview script is never executed here.
-    $preview = Join-Path (Split-Path -Parent $PSScriptRoot) 'design-preview\archive-uploader-kawaii-v2.html'
-    if (-not [IO.File]::Exists($preview)) { return }
-    $html = [IO.File]::ReadAllText($preview, $utf8)
-    $cat = [regex]::Match($html, '(?s)<picture class="au2-tab-cat".*?srcset="(data:image/png;base64,[A-Za-z0-9+/=]+)".*?src="(data:image/gif;base64,[A-Za-z0-9+/=]+)"')
-    $packed = [regex]::Match($html, '(?s)const runnerFrames = \{(.*?)\r?\n  \};').Groups[1].Value
-    $frames = @{}
-    foreach ($pose in @('idle', 'running', 'stopping', 'cheering')) {
-        $data = [regex]::Match($packed, "(?s)\b${pose}:\s*\[(.*?)\]").Groups[1].Value
-        $frames[$pose] = @([regex]::Matches($data, "'([A-Za-z0-9+/=]+)'") | ForEach-Object { $_.Groups[1].Value })
-    }
-    @{
-        cat = $cat.Groups[2].Value; stillCat = $cat.Groups[1].Value
-        runner = if ($frames.idle.Count -ge 2 -and $frames.running.Count -ge 9 -and
-            $frames.stopping.Count -ge 2 -and $frames.cheering.Count -ge 13) { $frames }
+function Get-PackagedArtwork {
+    try {
+        [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'artwork.json'), $utf8) | ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        # Artwork is optional so a damaged file cannot prevent window initialization.
+        return $null
     }
 }
 
@@ -352,7 +342,7 @@ $view.Add_CoreWebView2InitializationCompleted({
                 'ready' {
                     if ($script:ready) { return }
                     $script:ready = $true
-                    Send-View 'artwork' (Get-ApprovedArtwork)
+                    Send-View 'artwork' (Get-PackagedArtwork)
                     Send-View 'progress-labels' @{ stages = $stageStatus; phases = $phaseStatus }
                     $timer.Start()
                     Refresh-Snapshot
