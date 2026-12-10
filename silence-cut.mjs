@@ -4,6 +4,7 @@ import { basename, join, parse, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { probeMedia, requireVideoEnd } from './src/media-info.mjs';
 import { findSpeechGaps } from './src/silero.mjs';
 import { buildReport, timecode } from './src/report.mjs';
 
@@ -44,23 +45,6 @@ function run(tool, args, { onStderr = () => {}, onStdout } = {}) {
     if (streamResult.status === 'rejected') throw streamResult.reason;
     return streamResult.value;
   });
-}
-
-async function probe(file) {
-  const { streams, format } = JSON.parse(await run('ffprobe', [
-    '-v', 'error', ...localInput, '-show_streams', '-show_format', '-of', 'json', file
-  ]));
-  const video = streams.find((stream) => stream.codec_type === 'video' && !stream.disposition?.attached_pic);
-  const audio = streams.find((stream) => stream.codec_type === 'audio');
-  if (!video || !audio) throw new Error('映像と音声の両方がある動画ファイルを指定してください。');
-  const offset = Number(format.start_time ?? 0);
-  const startTime = (stream) => Math.max(0, Number(stream.start_time ?? offset) - offset);
-  const reportedDuration = Number(format.duration);
-  const endTime = (stream) => Number.isFinite(Number(stream.duration))
-    ? startTime(stream) + Number(stream.duration) : reportedDuration;
-  const duration = Math.max(endTime(video), endTime(audio));
-  if (!Number.isFinite(duration) || duration <= 0) throw new Error('動画の長さを取得できませんでした。');
-  return { video, audio, start: startTime(video), duration, displayedDuration: reportedDuration || duration };
 }
 
 function alignedAudio(sampleRate, duration) {
@@ -123,21 +107,21 @@ function cutExpression(cuts, position, boundary, during, outside) {
   return timeRange(0, cuts.length);
 }
 
-async function render(input, output, filterFile, media, cuts, progress) {
+async function render(input, output, [videoFilter, audioFilter], media, cuts, outputSeconds, progress) {
   const seconds = (tick) => tick / ticksPerSecond;
   const selectVideo = cutExpression(cuts, 't', seconds, () => 0, () => 1);
   const selectAudio = cutExpression(cuts, 'n', (tick) => tick, () => 0, () => 1);
   const removedAt = (index) => index === 0 ? 0 : Math.round((cuts[index - 1].to - cuts[index - 1].at) * 90000);
   const shiftVideo = cutExpression(cuts, 'T', seconds, removedAt, removedAt);
-  const filters = [
-    `[0:${media.video.index}]select='${selectVideo}',settb=1/90000,setpts='PTS-(${shiftVideo})',pad=ceil(iw/2)*2:ceil(ih/2)*2[v]`,
-    `[0:${media.audio.index}]${alignedAudio(48000, media.duration)},asetnsamples=n=960:p=0,aselect='${selectAudio}',asetpts=N/SR/TB[a]`
-  ];
-  await writeFile(filterFile, filters.join(';\n'), { flag: 'wx' });
-  const outputSeconds = media.duration - cuts.reduce((total, cut) => total + (cut.to - cut.from), 0);
-  await run('ffmpeg', [...inputFlags, '-loglevel', 'warning', '-stats_period', progress ? '1' : '15',
+  // A shared FFmpeg filter graph can end video early while audio keeps running.
+  await writeFile(videoFilter,
+    `select='${selectVideo}',settb=1/90000,setpts='PTS-(${shiftVideo})',pad=ceil(iw/2)*2:ceil(ih/2)*2`, { flag: 'wx' });
+  await writeFile(audioFilter,
+    `${alignedAudio(48000, media.duration)},asetnsamples=n=960:p=0,aselect='${selectAudio}',asetpts=N/SR/TB`, { flag: 'wx' });
+  await run('ffmpeg', [...inputFlags, '-xerror', '-loglevel', 'warning', '-stats_period', progress ? '1' : '15',
     ...(progress ? ['-progress', 'pipe:1', '-nostats'] : []), ...localInput, '-i', input,
-    '-/filter_complex', filterFile, '-map', '[v]', '-map', '[a]', '-fps_mode', 'vfr', '-enc_time_base', '1:90000',
+    '-map', `0:${media.video.index}`, '-map', `0:${media.audio.index}`,
+    '-/filter:v', videoFilter, '-/filter:a', audioFilter, '-fps_mode', 'vfr', '-enc_time_base:v', '1:90000',
     '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
     '-map_metadata', '-1', '-map_chapters', '-1', '-movflags', '+faststart', '-n', output], {
     onStdout: progress && (async (stream) => {
@@ -208,7 +192,8 @@ async function main() {
     throw error;
   });
   if (!(await stat(input)).isFile()) throw new Error('動画ファイルを1本指定してください。');
-  const media = await probe(input);
+  const media = await probeMedia(input);
+  requireVideoEnd(media);
   const log = values.json ? console.error : console.log;
   log(`無言を検出中 (${detector})  ${basename(input)}  ${timecode(media.displayedDuration)}`);
   const gaps = detector === 'silero'
@@ -227,21 +212,25 @@ async function main() {
   const report = join(dir, 'compare.html');
   const output = join(dir, 'trimmed.mp4');
   const pendingOutput = join(dir, 'rendering.mp4');
-  const filters = join(dir, 'filters.txt');
+  const filters = [join(dir, 'video-filter.txt'), join(dir, 'audio-filter.txt')];
   let outputDuration = media.displayedDuration;
   try {
     if (cuts.length) {
       log(`${cuts.length}箇所を短縮中…`);
       const progress = values.json && ((percent) => console.error(`ARCHIVE_RENDER ${percent}`));
-      await render(input, pendingOutput, filters, media, cuts, progress);
-      outputDuration = (await probe(pendingOutput)).displayedDuration;
-      await unlink(filters);
+      const lastCut = cuts.at(-1);
+      const outputSeconds = media.duration - (lastCut.to - lastCut.at);
+      await render(input, pendingOutput, filters, media, cuts, outputSeconds, progress);
+      const rendered = await probeMedia(pendingOutput);
+      requireVideoEnd(rendered, outputSeconds);
+      outputDuration = rendered.displayedDuration;
+      for (const filter of filters) await unlink(filter);
       await rename(pendingOutput, output);
     }
     await writeFile(report, buildReport({ input, hasOutput: cuts.length > 0, originalDuration: media.displayedDuration,
       outputDuration, cuts, options, unconfirmedSpeech }), { flag: 'wx' });
   } catch (error) {
-    await Promise.allSettled([report, output, pendingOutput, filters].map((path) => unlink(path)));
+    await Promise.allSettled([report, output, pendingOutput, ...filters].map((path) => unlink(path)));
     await rmdir(dir).catch(() => {});
     throw error;
   }

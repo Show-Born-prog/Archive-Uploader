@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { checkArchives, postArchiveUrl, publicState, runScheduledSources } from '../src/archive-run.mjs';
 import { downloadArchive, inspectArchive, parseArchiveUrl } from '../src/archive-source.mjs';
 import { AppError, firstSourceId, hasApprovedScope, makeStore, matchesPreview, saveSourceDraft, scopeOf, sourceSettings, withSource } from '../src/app-store.mjs';
+import { probeMedia, requireVideoEnd } from '../src/media-info.mjs';
 import { listVods } from '../src/twitch.mjs';
 import { connectYouTube, listYouTubeArchives, uploadVideo } from '../src/youtube.mjs';
 import { parseYouTubeChannel } from '../src/youtube-channel.mjs';
@@ -18,6 +19,10 @@ const session = 'https://www.googleapis.com/upload/youtube/v3/videos?upload_id=m
 const videoId = 'aBcDeF01234';
 const cipher = async (mode, text) => mode === 'protect' ? Buffer.from(text).toString('base64') : Buffer.from(text, 'base64').toString();
 const noBody = (status, headers) => new Response(null, { status, headers });
+const mediaInfo = (videoEnd, audioEnd) => ({ code: 0, stdout: JSON.stringify({
+  streams: [{ codec_type: 'video', duration: videoEnd }, { codec_type: 'audio', duration: audioEnd }],
+  format: { duration: Math.max(videoEnd, audioEnd) }
+}) });
 
 async function scratch(t) {
   const path = await mkdtemp(join(tmpdir(), 'archive-test-'));
@@ -80,6 +85,7 @@ test('first check previews only, then retries from the edited file and never rep
     twitch: async () => async (endpoint) => ({ data: endpoint === 'users' ? [{ id: 'source' }] : endpoint === 'videos' ? [video('10', { title: '今夜の配信' })] : [] }),
     inspectCategories: async () => { counts.categories++; return ['Just Chatting']; },
     youtube: async () => ({ channel: destination }),
+    validateMedia: async () => true,
     download: async (_job, root) => {
       counts.downloads++;
       const path = join(root, 'original.mp4');
@@ -440,10 +446,12 @@ test('URL downloading checks archive metadata and reuses a complete download for
     let downloads = 0;
     const save = () => assert.equal(job.title, metadata.title);
     const run = async (exe, args) => {
+      if (exe === 'ffprobe') return mediaInfo(100, 101);
       assert.equal(exe, 'yt-dlp.exe');
       assert.deepEqual(args.slice(-2), ['--', source.url]);
       assert.ok(args.includes('--no-cookies-from-browser'));
       if (args.includes('--dump-single-json')) return { code: 0, stdout: JSON.stringify(metadata) };
+      assert.ok(args.includes('--abort-on-unavailable-fragments'));
       downloads++;
       const path = join(args[args.indexOf('--paths') + 1], 'download.mp4');
       await writeFile(path, 'downloaded media');
@@ -454,8 +462,48 @@ test('URL downloading checks archive metadata and reuses a complete download for
     const path = await downloadArchive(job, root, save, run);
     assert.equal(await readFile(path, 'utf8'), 'downloaded media');
     assert.equal(await downloadArchive(job, root, save, run), path);
+    await rename(path, join(root, 'media', id, 'download.mp4'));
+    assert.equal(await downloadArchive(job, root, save, run), path);
     assert.equal(downloads, 1);
   }
+});
+
+test('a video that ends before its audio is rejected and reacquired without reusing download fragments', async (t) => {
+  const root = await scratch(t);
+  const id = '123';
+  const directory = join(root, 'media', id);
+  const original = join(directory, 'original.mp4');
+  const downloaded = join(directory, 'download.mp4');
+  const metadata = { id: 'v123', live_status: 'was_live', is_live: false };
+  let downloads = 0;
+  const run = async (exe, args) => {
+    if (exe === 'ffprobe') {
+      const file = await readFile(args.at(-1), 'utf8');
+      return mediaInfo(file === 'complete' ? 90 : 20, 90);
+    }
+    if (args.includes('--dump-single-json')) return { code: 0, stdout: JSON.stringify(metadata) };
+    assert.ok(args.includes('--abort-on-unavailable-fragments'));
+    downloads++;
+    assert.equal(args.includes('--force-overwrites'), downloads === 2);
+    if (downloads === 2) {
+      await assert.rejects(readFile(downloaded), { code: 'ENOENT' });
+      return { code: 1, stderr: 'connection reset by peer' };
+    }
+    await writeFile(downloaded, downloads === 1 ? 'incomplete' : 'complete');
+    return { code: 0, stdout: downloaded };
+  };
+  await assert.rejects(downloadArchive({ id }, root, null, run), /映像が途中で終わっている/);
+  await assert.rejects(readFile(original), { code: 'ENOENT' });
+  await assert.rejects(downloadArchive({ id }, root, null, run), /Twitchとの通信に失敗/);
+  assert.equal(await downloadArchive({ id }, root, null, run), original);
+  assert.equal(await readFile(original, 'utf8'), 'complete');
+});
+
+test('an export must reach the end of the planned edit even when both tracks stop early', async () => {
+  const complete = await probeMedia('complete.mp4', async () => mediaInfo(89.9, 90));
+  requireVideoEnd(complete, 90);
+  const incomplete = await probeMedia('incomplete.mp4', async () => mediaInfo(20, 20));
+  assert.throws(() => requireVideoEnd(incomplete, 90), /映像トラックが途中で終わっています/);
 });
 
 test('an interrupted YouTube download keeps its partial file and reports the cause without exposing the tool output', async (t) => {
@@ -532,6 +580,29 @@ test('URL posting uses the chosen settings and channel, and resumes without a se
   assert.deepEqual(state.jobs, []);
   assert.equal(state.run, null);
   assert.deepEqual([downloads, cuts, requests], [1, 1, 3]);
+});
+
+test('a pending job with a truncated saved edit is rendered again before upload', async (t) => {
+  const store = makeStore(await scratch(t), cipher);
+  await store.setAccount('youtube', { channel: destination }, { refreshToken: 'mock' });
+  const input = { url: `https://youtu.be/${videoId}`, channelId: destination.id, edit: (await store.settings()).edit };
+  const state = await store.state();
+  const id = `youtube-${videoId}`;
+  const original = join(store.root, 'original.mp4');
+  const oldEdit = join(store.root, 'incomplete.mp4');
+  await writeFile(original, 'original media');
+  await writeFile(oldEdit, 'incomplete media');
+  state.jobs[id] = { id, original, edit: { media: oldEdit } };
+  await store.saveState(state);
+
+  const media = join(store.root, 'complete.mp4');
+  await postArchiveUrl(store, input, {
+    youtube: async () => ({ channel: destination }),
+    validateMedia: async (path) => path === original,
+    cut: async (path) => { assert.equal(path, original); return { media }; },
+    upload: async (_client, job) => { assert.equal(job.edit.media, media); return videoId; }
+  });
+  assert.equal((await store.state()).jobs[id].videoId, videoId);
 });
 
 test('manually submitting an already posted Twitch archive reuses the scheduled result', async (t) => {

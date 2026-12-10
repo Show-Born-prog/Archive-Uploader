@@ -1,6 +1,7 @@
-import { mkdir, rename, stat } from 'node:fs/promises';
+import { mkdir, rename, stat, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { AppError, runTool, vodUrl } from './app-store.mjs';
+import { hasCompleteVideo } from './media-info.mjs';
 
 export const twitchSource = (id) => ({ platform: 'twitch', id, url: vodUrl(id) });
 export const youtubeSource = (id) => ({ platform: 'youtube', id, url: `https://www.youtube.com/watch?v=${id}` });
@@ -80,15 +81,24 @@ export async function downloadArchive(job, root, saveMetadata, run = runTool, pr
   const source = job.source ?? twitchSource(job.id);
   const directory = join(root, 'media', job.id);
   const media = join(directory, 'original.mp4');
-  if (await stat(media).then((entry) => entry.isFile() && entry.size > 0, () => false)) return media;
+  const downloaded = join(directory, 'download.mp4');
+  const exists = (file) => stat(file).then((entry) => entry.isFile(), () => false);
+  if (await exists(media) && await hasCompleteVideo(media, run)) return media;
   const { title } = await inspectArchive(source, source.platform === 'youtube' ? job.channelId : job.channel, run);
   if (saveMetadata && typeof title === 'string' && title.trim()) {
     job.title = title.trim();
     await saveMetadata();
   }
   await mkdir(directory, { recursive: true });
-  const flags = extractorFlags(source);
-  if (job.source) flags.push('--abort-on-unavailable-fragments');
+  const flags = [...extractorFlags(source), '--abort-on-unavailable-fragments'];
+  if (await exists(downloaded)) {
+    if (await hasCompleteVideo(downloaded, run)) {
+      await rename(downloaded, media);
+      return media;
+    }
+    await unlink(downloaded);
+    flags.push('--force-overwrites');
+  }
   if (source.platform === 'youtube') flags.push('--retry-sleep', 'http:exp=1:8', '--retry-sleep', 'fragment:exp=1:8');
   if (progress) flags.push('--progress', '--newline', '--progress-delta', '1',
     '--progress-template', 'download:ARCHIVE_PROGRESS %(info.vcodec)s %(info.acodec)s %(progress._percent_str)s',
@@ -103,11 +113,12 @@ export async function downloadArchive(job, root, saveMetadata, run = runTool, pr
       progress(percent === undefined ? null : Number(percent), video === 'none' ? 'audio' : audio === 'none' ? 'video' : null);
     }) });
   if (result.code !== 0) throw extractionError(result, source.platform, true);
-  const downloaded = join(directory, 'download.mp4');
   const finalPath = result.stdout.split(/[\r\n]/).filter((line) => line && !line.startsWith('ARCHIVE_')).at(-1);
-  if (resolve(finalPath || '.') !== resolve(downloaded) ||
-      !await stat(downloaded).then((entry) => entry.isFile() && entry.size > 0, () => false)) {
+  if (resolve(finalPath || '.') !== resolve(downloaded) || !await exists(downloaded)) {
     throw new AppError('アーカイブの動画ファイルを取得できませんでした。配信終了後の処理状況と保存先の空き容量を確認してください。');
+  }
+  if (!await hasCompleteVideo(downloaded, run)) {
+    throw new AppError('取得した動画の映像が途中で終わっているか、ファイルを読み取れません。再実行すると、最初から取得し直します。');
   }
   await rename(downloaded, media);
   return media;

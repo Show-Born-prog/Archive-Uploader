@@ -2,6 +2,7 @@ import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AppError, editSettings, findSource, firstSourceId, hasApprovedScope, messageFor, project, runTool, scopeOf } from './app-store.mjs';
 import { archiveKey, downloadArchive, parseArchiveUrl } from './archive-source.mjs';
+import { hasCompleteVideo } from './media-info.mjs';
 import { listVods, twitchClient, vodFilter } from './twitch.mjs';
 import { listYouTubeArchives, uploadVideo, youtubeClient } from './youtube.mjs';
 
@@ -22,7 +23,8 @@ export async function cutMedia(input, output, edit, progress) {
 
 const phaseOf = (job) => job.edit ? 'upload' : job.original ? 'edit' : 'download';
 const now = () => new Date().toISOString();
-const usableFile = (path) => path && stat(path).then((info) => info.isFile() && info.size > 0, () => false);
+const usableFile = async (path, validate) => path &&
+  await stat(path).then((info) => info.isFile() && info.size > 0, () => false) && validate(path);
 const connectedYouTube = async (store, account) => youtubeClient(account, await store.secret('youtube'));
 const needYouTube = '「接続」タブでYouTubeに接続し、投稿先チャンネルを確定してください。';
 
@@ -53,14 +55,15 @@ async function processJob(job, store, client, edit, persist, mark, dependencies)
     Object.assign(job, { status: stage, updatedAt: now() });
     await mark(stage, job);
   };
-  if (!job.upload && !await usableFile(job.original)) {
+  const validate = dependencies.validateMedia ?? hasCompleteVideo;
+  if (!job.upload && !await usableFile(job.original, validate)) {
     job.edit = null;
     await advance('download');
     job.original = await withProgress(job, persist, (progress) =>
       (dependencies.download ?? downloadArchive)(job, store.root, job.source && persist, undefined, progress));
     await persist();
   }
-  if (!job.upload && !await usableFile(job.edit?.media)) {
+  if (!job.upload && !await usableFile(job.edit?.media, validate)) {
     await advance('edit');
     job.edit = await withProgress(job, persist, (progress) =>
       (dependencies.cut ?? cutMedia)(job.original, join(store.root, 'media', job.id, 'edits'), edit, progress));
