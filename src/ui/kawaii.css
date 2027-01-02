@@ -421,6 +421,7 @@ html, body { margin: 0; background: #f8fcff; }
 #archive-kawaii-v2 .au2-file [data-file-name] { min-height: 33px; }
 #archive-kawaii-v2 .au2-trial-destination { margin-inline-start: auto; }
 #archive-kawaii-v2 .au2-result-details { display: grid; gap: 4px; max-height: 74px; overflow: auto; overflow-wrap: anywhere; }
+#archive-kawaii-v2 .au2-times { display: flex; flex-wrap: wrap; column-gap: 10px; color: var(--muted); }
 #archive-kawaii-v2 [data-auto-detail] { display: block; height: 74px; overflow-x: hidden; }
 #archive-kawaii-v2 [data-auto-detail] p:not(:empty) + p:not(:empty) { margin-top: 4px; }
 #archive-kawaii-v2 [data-cut-detail] { max-height: 112px; padding-block-end: 4px; overflow-x: hidden; }

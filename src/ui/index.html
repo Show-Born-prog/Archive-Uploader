@@ -68,6 +68,15 @@
             </label>
             <p data-threshold-note>小さな声が切れるときは値を下げます。</p>
           </div>
+          <label class="au2-field">
+            <span class="au2-field-caption">映像の書き出し</span>
+            <span class="au2-field-control">
+              <select name="encoder">
+                <option value="auto">自動（NVIDIA NVENC 優先）</option>
+                <option value="cpu">CPU のみ（x264）</option>
+              </select>
+            </span>
+          </label>
           <div><button type="submit" class="au2-primary">無言カット設定を保存</button></div>
         </form>
 

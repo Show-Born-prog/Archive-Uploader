@@ -9,9 +9,10 @@ import { listYouTubeArchives, uploadVideo, youtubeClient } from './youtube.mjs';
 export async function cutMedia(input, output, edit, progress) {
   const detectorOption = edit.detector === 'silero' ? `--speech-threshold=${edit.speechThreshold}` : `--noise-db=${edit.noiseDb}`;
   const result = await runTool(process.execPath, [join(project, 'silence-cut.mjs'), '--json', '--output-dir', output,
-    `--detector=${edit.detector}`, detectorOption, `--min-silence=${edit.minSilence}`, `--keep=${edit.keep}`, '--', input], {
+    `--encoder=${edit.encoder ?? 'auto'}`, `--detector=${edit.detector}`, detectorOption, `--min-silence=${edit.minSilence}`, `--keep=${edit.keep}`, '--', input], {
     onLine: progress && ((line) => {
-      if (line.startsWith('ARCHIVE_RENDER ')) progress(Number(line.slice(15)), 'render');
+      const match = /^ARCHIVE_RENDER (h264_nvenc|libx264) (\S+)$/.exec(line);
+      if (match) progress(Number(match[2]), match[1]);
     })
   });
   if (result.code !== 0) {
@@ -28,10 +29,16 @@ const usableFile = async (path, validate) => path &&
 const connectedYouTube = async (store, account) => youtubeClient(account, await store.secret('youtube'));
 const needYouTube = '「接続」タブでYouTubeに接続し、投稿先チャンネルを確定してください。';
 
-export async function withProgress(target, persist, work) {
+export async function withProgress(target, persist, work, timeField) {
   let pending;
   let lastSave = 0;
   target.progress = null;
+  // Accumulate active transfer time across retries, excluding time between runs.
+  const started = performance.now();
+  const previous = target[timeField] ?? 0;
+  const recordTime = () => {
+    if (timeField) target[timeField] = previous + Math.round(performance.now() - started);
+  };
   const report = (value, phase = null) => {
     const percent = Number.isFinite(value) ? Math.max(0, Math.min(99, Math.floor(value))) : null;
     if (target.progress?.percent === percent && target.progress?.phase === phase) return pending;
@@ -39,12 +46,13 @@ export async function withProgress(target, persist, work) {
     target.progress = { percent, phase };
     if (!pending && (phaseChanged || Date.now() - lastSave >= 1500)) {
       lastSave = Date.now();
+      recordTime();
       pending = persist().catch(() => {}).finally(() => { pending = null; });
     }
     return pending;
   };
   try { return await work(report); }
-  finally { await pending; target.progress = null; }
+  finally { recordTime(); await pending; target.progress = null; }
 }
 
 async function processJob(job, store, client, edit, persist, mark, dependencies) {
@@ -60,10 +68,11 @@ async function processJob(job, store, client, edit, persist, mark, dependencies)
     job.edit = null;
     await advance('download');
     job.original = await withProgress(job, persist, (progress) =>
-      (dependencies.download ?? downloadArchive)(job, store.root, job.source && persist, undefined, progress));
+      (dependencies.download ?? downloadArchive)(job, store.root, job.source && persist, undefined, progress), 'downloadMs');
     await persist();
   }
   if (!job.upload && !await usableFile(job.edit?.media, validate)) {
+    job.edit = null;
     await advance('edit');
     job.edit = await withProgress(job, persist, (progress) =>
       (dependencies.cut ?? cutMedia)(job.original, join(store.root, 'media', job.id, 'edits'), edit, progress));
@@ -71,7 +80,7 @@ async function processJob(job, store, client, edit, persist, mark, dependencies)
   }
   await advance('upload');
   job.videoId = await withProgress(job, persist, (progress) =>
-    (dependencies.upload ?? uploadVideo)(client, job, store.cipher, persist, progress));
+    (dependencies.upload ?? uploadVideo)(client, job, store.cipher, persist, progress), 'uploadMs');
   Object.assign(job, { upload: null, status: 'posted', destinationId: client.channel.id, postedAt: now() });
 }
 
@@ -242,7 +251,7 @@ export function publicState({ categoryCache, jobs, urlJobId, ...state }, busy) {
   const publicJob = (job) => ({
     id: job.id, title: job.title, channel: job.channel, status: job.status, error: job.error, next: phaseOf(job),
     videoId: job.videoId, edit: job.edit, createdAt: job.createdAt, updatedAt: job.updatedAt, categories: job.categories,
-    source: job.source, postedAt: job.postedAt,
+    source: job.source, postedAt: job.postedAt, downloadMs: job.downloadMs, uploadMs: job.uploadMs,
     mediaRemovedAt: job.mediaRemovedAt, processingFailed: job.processingFailed, cleanupError: job.cleanupError || job.cleanupCheckError
   });
   const job = jobs[urlJobId];

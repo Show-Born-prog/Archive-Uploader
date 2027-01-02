@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { probeMedia, requireVideoEnd } from './src/media-info.mjs';
+import { encodeVideo } from './src/video-encoder.mjs';
 import { findSpeechGaps } from './src/silero.mjs';
 import { buildReport, timecode } from './src/report.mjs';
 
@@ -107,7 +108,7 @@ function cutExpression(cuts, position, boundary, during, outside) {
   return timeRange(0, cuts.length);
 }
 
-async function render(input, output, [videoFilter, audioFilter], media, cuts, outputSeconds, progress) {
+async function render(input, output, [videoFilter, audioFilter], media, cuts, outputSeconds, mode, progress) {
   const seconds = (tick) => tick / ticksPerSecond;
   const selectVideo = cutExpression(cuts, 't', seconds, () => 0, () => 1);
   const selectAudio = cutExpression(cuts, 'n', (tick) => tick, () => 0, () => 1);
@@ -118,19 +119,26 @@ async function render(input, output, [videoFilter, audioFilter], media, cuts, ou
     `select='${selectVideo}',settb=1/90000,setpts='PTS-(${shiftVideo})',pad=ceil(iw/2)*2:ceil(ih/2)*2`, { flag: 'wx' });
   await writeFile(audioFilter,
     `${alignedAudio(48000, media.duration)},asetnsamples=n=960:p=0,aselect='${selectAudio}',asetpts=N/SR/TB`, { flag: 'wx' });
-  await run('ffmpeg', [...inputFlags, '-xerror', '-loglevel', 'warning', '-stats_period', progress ? '1' : '15',
+  const args = [...inputFlags, '-xerror', '-loglevel', 'warning', '-stats_period', progress ? '1' : '15',
     ...(progress ? ['-progress', 'pipe:1', '-nostats'] : []), ...localInput, '-i', input,
     '-map', `0:${media.video.index}`, '-map', `0:${media.audio.index}`,
-    '-/filter:v', videoFilter, '-/filter:a', audioFilter, '-fps_mode', 'vfr', '-enc_time_base:v', '1:90000',
-    '-c:v', 'libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
-    '-map_metadata', '-1', '-map_chapters', '-1', '-movflags', '+faststart', '-n', output], {
-    onStdout: progress && (async (stream) => {
-      for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
-        const match = /^out_time_us=(\d+)$/.exec(line);
-        if (match) progress(Number(match[1]) / (outputSeconds * 10000));
-      }
-    }),
-    onStderr: (chunk) => { if (process.stderr.isTTY) process.stderr.write(chunk); }
+    '-/filter:v', videoFilter, '-/filter:a', audioFilter, '-fps_mode', 'vfr', '-enc_time_base:v', '1:90000'];
+  return encodeVideo(mode, media.video, output, async (codec, settings) => {
+    if (progress) progress(0, codec);
+    else console.log(`書き出し中 (${codec})`);
+    await run('ffmpeg', [...args, '-c:v', codec, ...settings, '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
+      '-map_metadata', '-1', '-map_chapters', '-1', '-movflags', '+faststart', '-n', output], {
+      onStdout: progress && (async (stream) => {
+        for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
+          const match = /^out_time_us=(\d+)$/.exec(line);
+          if (match) progress(Number(match[1]) / (outputSeconds * 10000), codec);
+        }
+      }),
+      onStderr: (chunk) => { if (process.stderr.isTTY) process.stderr.write(chunk); }
+    });
+    const rendered = await probeMedia(output);
+    requireVideoEnd(rendered, outputSeconds);
+    return rendered.displayedDuration;
   });
 }
 
@@ -162,11 +170,12 @@ async function main() {
     help: { type: 'boolean', short: 'h' }, detector: { type: 'string' },
     'noise-db': { type: 'string' }, 'min-silence': { type: 'string' }, keep: { type: 'string' },
     'speech-threshold': { type: 'string' }, 'output-dir': { type: 'string' },
-    json: { type: 'boolean' }
+    encoder: { type: 'string', default: 'auto' }, json: { type: 'boolean' }
   } });
   if (values.help || process.argv.length === 2) {
     console.log('使い方: node silence-cut.mjs [設定] "動画ファイルのパス"\n' +
       '  --detector volume|silero (初期値 volume)\n' +
+      '  --encoder auto|cpu (初期値 auto、NVENC が使えない場合は CPU)\n' +
       '  --min-silence 秒 (3)  --keep 秒 (1)\n' +
       `  --noise-db dB (${defaultNoiseDb}、変更時は --noise-db=-35 の形式)\n` +
       '  --speech-threshold 確率 (0.35)  --output-dir 出力先');
@@ -174,6 +183,7 @@ async function main() {
   }
   if (positionals.length !== 1) throw new Error('動画ファイルを1本指定してください。');
   const detector = values.detector ?? 'volume';
+  if (!['auto', 'cpu'].includes(values.encoder)) throw new Error('--encoder は auto または cpu を指定してください。');
   if (!['volume', 'silero'].includes(detector)) throw new Error('--detector は volume または silero を指定してください。');
   if ((detector === 'volume' && values['speech-threshold'] !== undefined) ||
       (detector === 'silero' && values['noise-db'] !== undefined)) {
@@ -196,6 +206,7 @@ async function main() {
   requireVideoEnd(media);
   const log = values.json ? console.error : console.log;
   log(`無言を検出中 (${detector})  ${basename(input)}  ${timecode(media.displayedDuration)}`);
+  const detectStart = performance.now();
   const gaps = detector === 'silero'
     ? await findSpeechGaps((consume) => run('ffmpeg', [
       ...inputFlags, '-loglevel', 'error', ...localInput, '-i', input,
@@ -207,6 +218,7 @@ async function main() {
     : await findQuietGaps(input, media, options);
   const unconfirmedSpeech = gaps.length === 1 && gaps[0][0] <= 0.02 && gaps[0][1] >= media.duration - 0.02;
   const cuts = unconfirmedSpeech ? [] : planCuts(gaps, media, options);
+  const detectMs = Math.round(performance.now() - detectStart);
   const root = values['output-dir'] ? resolve(values['output-dir']) : join(projectDir, 'silence-cut-output');
   const dir = await makeRunDir(root, input);
   const report = join(dir, 'compare.html');
@@ -214,21 +226,24 @@ async function main() {
   const pendingOutput = join(dir, 'rendering.mp4');
   const filters = [join(dir, 'video-filter.txt'), join(dir, 'audio-filter.txt')];
   let outputDuration = media.displayedDuration;
+  let encoder = null;
+  let encodeMs = 0;
   try {
     if (cuts.length) {
       log(`${cuts.length}箇所を短縮中…`);
-      const progress = values.json && ((percent) => console.error(`ARCHIVE_RENDER ${percent}`));
+      const progress = values.json && ((percent, codec) => console.error(`ARCHIVE_RENDER ${codec} ${percent}`));
       const lastCut = cuts.at(-1);
       const outputSeconds = media.duration - (lastCut.to - lastCut.at);
-      await render(input, pendingOutput, filters, media, cuts, outputSeconds, progress);
-      const rendered = await probeMedia(pendingOutput);
-      requireVideoEnd(rendered, outputSeconds);
-      outputDuration = rendered.displayedDuration;
+      const encodeStart = performance.now();
+      const rendered = await render(input, pendingOutput, filters, media, cuts, outputSeconds, values.encoder, progress);
+      encodeMs = Math.round(performance.now() - encodeStart);
+      encoder = rendered.encoder;
+      outputDuration = rendered.duration;
       for (const filter of filters) await unlink(filter);
       await rename(pendingOutput, output);
     }
     await writeFile(report, buildReport({ input, hasOutput: cuts.length > 0, originalDuration: media.displayedDuration,
-      outputDuration, cuts, options, unconfirmedSpeech }), { flag: 'wx' });
+      outputDuration, cuts, options, unconfirmedSpeech, detectMs, encodeMs, encoder }), { flag: 'wx' });
   } catch (error) {
     await Promise.allSettled([report, output, pendingOutput, ...filters].map((path) => unlink(path)));
     await rmdir(dir).catch(() => {});
@@ -236,9 +251,10 @@ async function main() {
   }
   if (unconfirmedSpeech) log('音声の判定全体が無言だったため、変更を見送りました。');
   else if (cuts.length === 0) log('カット対象はありません。');
+  log(`無言検出 ${detectMs / 1000}秒　` + (encoder ? `書き出し ${encodeMs / 1000}秒 (${encoder})` : '書き出しなし'));
   log(`${timecode(media.displayedDuration)} → ${timecode(outputDuration)}\n比較レポート  ${report}`);
   if (cuts.length) log(`短縮した動画  ${output}`);
-  if (values.json) console.log(JSON.stringify({ report, media: cuts.length ? output : input,
+  if (values.json) console.log(JSON.stringify({ report, media: cuts.length ? output : input, detectMs, encodeMs, encoder,
     originalDuration: media.displayedDuration, outputDuration, cuts: cuts.length, unconfirmedSpeech }));
 }
 

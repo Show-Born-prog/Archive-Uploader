@@ -5,7 +5,7 @@ const get = selector => root.querySelector(selector);
 const action = name => get(`[data-action="${name}"]`);
 const forms = Object.fromEntries([...root.querySelectorAll('[data-form]')].map(form => [form.dataset.form, form]));
 const sourceFields = ['platform', 'channel', 'keywords', 'categories', 'days', 'time'];
-const editFields = ['detector', 'noiseDb', 'minSilence', 'keep', 'speechThreshold'];
+const editFields = ['detector', 'noiseDb', 'minSilence', 'keep', 'speechThreshold', 'encoder'];
 const sourcePicker = get('[data-source-picker]');
 const sourceChoices = get('#au2-source-choices');
 const sourcePickerLabel = get('[data-source-label]');
@@ -229,6 +229,39 @@ function editDetail(edit) {
   return `${duration(edit.originalDuration)} → ${duration(edit.outputDuration)}　${edit.cuts}箇所${note}`;
 }
 
+function elapsedTime(ms) {
+  if (ms < 1000) return `${ms}ms`;
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return `${Math.round(ms / 100) / 10}秒`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}分${seconds % 60}秒`;
+  return duration(seconds).split('.')[0];
+}
+
+function resultText(element, caption, failed, { edit, downloadMs, uploadMs } = {}) {
+  const times = [];
+  function add(label, ms) {
+    if (Number.isFinite(ms)) times.push(`${label} ${elapsedTime(ms)}`);
+  }
+  add('取得', downloadMs);
+  add('無言検出', edit?.detectMs);
+  if (edit?.encoder === null) times.push('書き出しなし');
+  else if (edit?.encoder) add(edit.encoder === 'h264_nvenc' ? 'GPU書き出し（NVENC）' : 'CPU書き出し（x264）', edit.encodeMs);
+  add('投稿', uploadMs);
+  element.toggleAttribute('data-failed', Boolean(failed));
+  if (element.textContent === caption + times.join('')) return;
+  element.replaceChildren(caption);
+  if (times.length) {
+    const line = document.createElement('span');
+    line.className = 'au2-times';
+    for (const value of times) {
+      const part = document.createElement('span');
+      part.textContent = value;
+      line.append(part);
+    }
+    element.append(line);
+  }
+}
+
 function currentPost() {
   const job = snapshot?.state.urlJob;
   return job?.source?.url === url.value.trim() || operation?.action === 'post-archive-url' ? job : undefined;
@@ -275,7 +308,7 @@ function renderRows() {
   const channel = snapshot?.settings.sources.length > 1 ? row?.channel : '';
   const detail = preview ? (row?.categories?.length ? `Twitchカテゴリー　${row.categories.join('、')}` : '')
     : [channel, row?.error || row?.cleanupError, editDetail(row?.edit)].filter(Boolean).join('　');
-  text(get('[data-row-status]'), detail, row?.error || row?.cleanupError);
+  resultText(get('[data-row-status]'), detail, row?.error || row?.cleanupError, preview ? undefined : row);
   action('open-vod').disabled = !row;
   const youtube = row ? row.source?.platform === 'youtube' : currentSource()?.platform === 'youtube';
   text(action('open-vod'), youtube ? '元の配信を開く' : 'Twitchで開く');
@@ -438,7 +471,7 @@ function renderCut(busy) {
   action('trial-report').disabled = !trial?.report || cutting;
   const trialError = errors.trial || errors['save-edit'] || errors['set-trial-directory'];
   const trialCaption = cutting ? '' : trial ? `${localDate(trial.updatedAt)}　試し切り完了　${editDetail(trial)}` : '';
-  text(get('[data-trial-status]'), trialError || trialCaption, trialError);
+  resultText(get('[data-trial-status]'), trialError || trialCaption, trialError, { edit: cutting || trialError ? null : trial });
 
   const destination = snapshot?.youtube?.channel.title;
   const destinationText = `投稿先　${destination ? `${destination}-非公開` : '未接続'}`;
@@ -456,7 +489,7 @@ function renderCut(busy) {
   text(action('post-report'), post?.mediaRemovedAt ? 'カット記録を開く' : '比較レポート');
   const postError = errors['post-archive-url'] || (!posting && (post?.error || post?.cleanupError));
   const posted = !posting && post?.videoId ? `非公開で投稿済み　${post.title}` : '';
-  text(get('[data-post-status]'), postError || posted, postError);
+  resultText(get('[data-post-status]'), postError || posted, postError, posting || errors['post-archive-url'] ? undefined : post);
 }
 
 function renderConnection(busy) {

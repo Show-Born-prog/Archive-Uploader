@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkArchives, postArchiveUrl, publicState, runScheduledSources } from '../src/archive-run.mjs';
+import { checkArchives, cutMedia, postArchiveUrl, publicState, runScheduledSources, withProgress } from '../src/archive-run.mjs';
 import { downloadArchive, inspectArchive, parseArchiveUrl } from '../src/archive-source.mjs';
-import { AppError, firstSourceId, hasApprovedScope, makeStore, matchesPreview, saveSourceDraft, scopeOf, sourceSettings, withSource } from '../src/app-store.mjs';
+import { AppError, editSettings, firstSourceId, hasApprovedScope, makeStore, matchesPreview, runTool, saveSourceDraft, scopeOf, sourceSettings, withSource } from '../src/app-store.mjs';
 import { probeMedia, requireVideoEnd } from '../src/media-info.mjs';
+import { encodeVideo, nvencBitrate } from '../src/video-encoder.mjs';
 import { listVods } from '../src/twitch.mjs';
 import { connectYouTube, listYouTubeArchives, uploadVideo } from '../src/youtube.mjs';
 import { parseYouTubeChannel } from '../src/youtube-channel.mjs';
@@ -29,6 +30,85 @@ async function scratch(t) {
   t.after(() => rm(path, { recursive: true, force: true }));
   return path;
 }
+
+const hd = { width: 1920, height: 1080, avg_frame_rate: '60000/1001', bit_rate: '9500000' };
+
+test('NVENC targets the video bitrate with a resolution and frame rate estimate for missing metadata', () => {
+  assert.equal(nvencBitrate(hd), 9500000);
+  assert.equal(nvencBitrate({ ...hd, bit_rate: '6000000' }), 6000000);
+  assert.equal(nvencBitrate({ ...hd, bit_rate: 'N/A', avg_frame_rate: '0/0' }), 4976640);
+  assert.ok(nvencBitrate({ ...hd, bit_rate: undefined, width: 1280, height: 720 }) < nvencBitrate(hd));
+});
+
+test('automatic encoding removes failed output before one CPU retry and reports the successful encoder', async (t) => {
+  const output = join(await scratch(t), 'rendering.mp4');
+  const calls = [];
+  const { encoder } = await encodeVideo('auto', hd, output, async (name, args) => {
+    calls.push([name, ...args]);
+    await writeFile(output, name, { flag: 'wx' });
+    if (name === 'h264_nvenc') throw new Error('NVENC failed');
+  });
+  assert.equal(encoder, 'libx264');
+  assert.deepEqual(calls, [['h264_nvenc', '-preset', 'p4', '-b:v', '9500000'], ['libx264', '-preset', 'fast', '-crf', '20']]);
+  assert.equal(await readFile(output, 'utf8'), encoder);
+  await assert.rejects(encodeVideo('auto', hd, output, async name => {
+    throw new Error(`${name}: No space left on device`);
+  }), /h264_nvenc: No space/);
+  await assert.rejects(encodeVideo('cpu', hd, output, async name => {
+    assert.equal(name, 'libx264');
+    throw new Error('CPU failed');
+  }), /CPU failed/);
+});
+
+test('a successful NVENC export finishes without running the CPU encoder', async (t) => {
+  const output = join(await scratch(t), 'rendering.mp4');
+  const result = await encodeVideo('auto', hd, output, async (name) => {
+    assert.equal(name, 'h264_nvenc');
+    return 36.08;
+  });
+  assert.deepEqual(result, { encoder: 'h264_nvenc', duration: 36.08 });
+});
+
+test('cutMedia reports the actual encoder, times and unchanged media when no cut is necessary', async (t) => {
+  const root = await scratch(t);
+  const input = join(root, 'sample.mp4');
+  const edit = (await makeStore(root).settings()).edit;
+  for (const tool of ['ffmpeg', 'ffprobe']) {
+    try { await runTool(tool, ['-version']); }
+    catch (error) { if (error.code === 'ENOENT') return t.skip(`${tool} not installed`); throw error; }
+  }
+  const generated = await runTool('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=320x240:r=25:d=6',
+    '-f', 'lavfi', '-i', 'sine=d=6', '-af', "volume=0:enable='between(t,1,5)'", '-c:v', 'libx264', '-c:a', 'aac', input]);
+  assert.equal(generated.code, 0, generated.stderr);
+  for (const encoder of ['cpu', 'auto']) {
+    const phases = [];
+    const result = await cutMedia(input, root, { ...edit, encoder }, (_, phase) => phases.push(phase));
+    assert.equal(result.cuts, 1);
+    assert.ok(result.detectMs > 0 && result.encodeMs > 0);
+    assert.equal(phases[0], encoder === 'auto' ? 'h264_nvenc' : 'libx264');
+    assert.equal(phases.at(-1), result.encoder);
+    assert.ok((await readFile(result.report, 'utf8')).includes(result.encoder));
+    const { videoEnd, duration } = await probeMedia(result.media);
+    assert.ok(Math.abs(videoEnd - duration) <= 0.04 && Math.abs(duration - 3) < 0.1);
+  }
+  const unchanged = await cutMedia(input, root, { ...edit, minSilence: 8 }, () => assert.fail('unexpected render'));
+  assert.equal(unchanged.media, await realpath(input));
+  assert.equal(unchanged.encoder, null);
+  assert.equal(unchanged.encodeMs, 0);
+  assert.ok(unchanged.detectMs > 0);
+});
+
+test('transfer time preserves earlier attempts and is saved even on failure', async () => {
+  const job = { uploadMs: 5000 };
+  let checkpoint;
+  await assert.rejects(withProgress(job, async () => { checkpoint = job.uploadMs; }, async report => {
+    await new Promise(resolve => setTimeout(resolve, 10));
+    await report(50);
+    throw new Error('offline');
+  }, 'uploadMs'), /offline/);
+  assert.ok(checkpoint > 5000 && job.uploadMs >= checkpoint);
+  assert.equal(job.progress, null);
+});
 
 test('Twitch preview paginates and filters by time, title, type, visibility and active stream', async () => {
   const helix = async (endpoint, params) => {
@@ -97,7 +177,7 @@ test('first check previews only, then retries from the edited file and never rep
       await mkdir(directory, { recursive: true });
       const media = join(directory, 'trimmed.mp4');
       await writeFile(media, 'edited media');
-      return { media, cuts: 1 };
+      return { media, cuts: 1, encoder: 'h264_nvenc', detectMs: 2000, encodeMs: 11000 };
     },
     upload: async () => {
       if (++counts.uploads === 1) throw new AppError('mock upload failure');
@@ -114,9 +194,16 @@ test('first check previews only, then retries from the edited file and never rep
   await store.saveSettings(withSource(settings, { ...source, auto: true, scope: { key: scopeOf(source), cutoff: preview.cutoff } }));
   assert.deepEqual(await checkArchives(store, 'scheduled', dependencies), { posted: 0, failed: 1 });
   assert.equal((await store.state()).jobs['10'].error, 'mock upload failure');
+  const failed = publicState(await store.state()).jobs[0];
+  assert.ok(failed.downloadMs >= 0 && failed.uploadMs >= 0);
   assert.deepEqual(await checkArchives(store, 'manual', dependencies), { posted: 1, failed: 0 });
   assert.deepEqual(await checkArchives(store, 'scheduled', dependencies), { posted: 0, failed: 0 });
   assert.deepEqual(counts, { categories: 1, downloads: 1, edits: 1, uploads: 2 });
+  const posted = publicState(await store.state()).jobs[0];
+  assert.deepEqual(posted.edit, failed.edit);
+  assert.equal(posted.edit.encoder, 'h264_nvenc');
+  assert.equal(posted.downloadMs, failed.downloadMs);
+  assert.ok(posted.uploadMs >= failed.uploadMs);
   assert.equal((await store.state()).jobs['10'].videoId, videoId);
   assert.equal(await readFile(join(store.root, 'original.mp4'), 'utf8'), 'mock media');
 });
@@ -137,6 +224,8 @@ test('legacy scope, preview, run, edit settings and completed schedule slot are 
   assert.deepEqual(settings.sources, [{ ...source, id: firstSourceId, platform: 'twitch', scope }]);
   assert.equal(settings.edit.noiseDb, -40);
   assert.equal(settings.edit.detector, 'volume');
+  assert.equal(settings.edit.encoder, 'auto');
+  assert.throws(() => editSettings({ ...settings.edit, encoder: 'unknown' }), /書き出し/);
   assert.equal(await readFile(join(root, 'settings.json'), 'utf8'), settingsJson);
   const state = await store.state();
   assert.deepEqual(state.sourceStates[firstSourceId], { preview, run: { ...run, sourceId: firstSourceId }, lastScheduledSlot });
@@ -536,7 +625,7 @@ test('URL posting uses the chosen settings and channel, and resumes without a se
   const store = makeStore(await scratch(t), cipher);
   await store.setAccount('youtube', { channel: destination }, { refreshToken: 'mock' });
   const input = { url: `https://youtu.be/${videoId}?t=15`, channelId: destination.id,
-    edit: { ...(await store.settings()).edit, minSilence: 8 } };
+    edit: { ...(await store.settings()).edit, minSilence: 8, encoder: 'cpu' } };
   let downloads = 0;
   let cuts = 0;
   let requests = 0;
@@ -563,6 +652,7 @@ test('URL posting uses the chosen settings and channel, and resumes without a se
     cut: async (_original, directory, edit) => {
       cuts++;
       assert.equal(edit.minSilence, 8);
+      assert.equal(edit.encoder, 'cpu');
       await mkdir(directory, { recursive: true });
       const media = join(directory, 'trimmed.mp4');
       await writeFile(media, Buffer.alloc(32));
@@ -577,6 +667,7 @@ test('URL posting uses the chosen settings and channel, and resumes without a se
   await postArchiveUrl(store, input, dependencies);
   const state = publicState(await store.state());
   assert.equal(state.urlJob.videoId, 'TestVid0123');
+  assert.ok(state.urlJob.downloadMs >= 0 && state.urlJob.uploadMs >= 0);
   assert.deepEqual(state.jobs, []);
   assert.equal(state.run, null);
   assert.deepEqual([downloads, cuts, requests], [1, 1, 3]);
@@ -636,7 +727,8 @@ test('only confirmed YouTube posts release managed local videos and retain their
     writeFile(report, '<h1>Saved cuts</h1><div class="players"><video></video></div>')]);
   const state = await store.state();
   const postedAt = new Date().toISOString();
-  state.jobs[id] = { id, title: 'Archived stream', status: 'posted', postedAt, updatedAt: postedAt, videoId, original, edit: { media, report } };
+  state.jobs[id] = { id, title: 'Archived stream', status: 'posted', postedAt, updatedAt: postedAt, videoId, original,
+    downloadMs: 1500, uploadMs: 3000, edit: { media, report, encoder: 'libx264', detectMs: 70, encodeMs: 900 } };
   state.jobs['123'] = { id: '123', status: 'posted', updatedAt: postedAt, videoId, original: userFile, edit: { media: userFile } };
   state.urlJobId = id;
   await store.saveState(state);
@@ -665,6 +757,9 @@ test('only confirmed YouTube posts release managed local videos and retain their
   const saved = (await store.state()).jobs[id];
   assert.equal(saved.videoId, videoId);
   assert.equal(saved.postedAt, postedAt);
+  assert.deepEqual(saved.edit, { ...state.jobs[id].edit, media: null });
+  assert.equal(saved.downloadMs, 1500);
+  assert.equal(saved.uploadMs, 3000);
   assert.ok(saved.mediaRemovedAt);
   await assert.rejects(readFile(original), { code: 'ENOENT' });
   await assert.rejects(readFile(media), { code: 'ENOENT' });

@@ -7,7 +7,7 @@ import { parseYouTubeChannel, youtubeChannelId } from './youtube-channel.mjs';
 
 export const project = fileURLToPath(new URL('../', import.meta.url));
 export const windowsPowerShell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-const defaultEdit = { detector: 'volume', noiseDb: -30, minSilence: 3, keep: 1, speechThreshold: 0.35 };
+const defaultEdit = { detector: 'volume', noiseDb: -30, minSilence: 3, keep: 1, speechThreshold: 0.35, encoder: 'auto' };
 export const defaultSource = { platform: 'twitch', channel: '', keywords: '雑談', categories: '', days: 1, time: '20:00', auto: false, autoSince: null, scope: null };
 export const firstSourceId = 'legacy';
 
@@ -131,10 +131,12 @@ function range(value, min, max, label) {
 
 export function editSettings(input) {
   if (!['volume', 'silero'].includes(input?.detector)) throw new AppError('検出方法を選択してください。');
+  const encoder = input.encoder ?? defaultEdit.encoder;
+  if (!['auto', 'cpu'].includes(encoder)) throw new AppError('書き出し方法を選択してください。');
   const minSilence = range(input.minSilence, 0.2, 600, '短縮する無言の長さ');
   const keep = range(input.keep, 0.2, 600, '残す長さ');
   if (keep >= minSilence) throw new AppError('残す長さは、短縮する無言の長さより短くしてください。');
-  return { detector: input.detector, minSilence, keep, noiseDb: range(input.noiseDb, -100, -1, '音量しきい値'),
+  return { detector: input.detector, encoder, minSilence, keep, noiseDb: range(input.noiseDb, -100, -1, '音量しきい値'),
     speechThreshold: range(input.speechThreshold, 0.01, 0.99, '発話しきい値') };
 }
 

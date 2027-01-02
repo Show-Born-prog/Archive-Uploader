@@ -11,7 +11,8 @@ export function timecode(seconds) {
   return fields.map((value) => String(value).padStart(2, '0')).join(':') + '.' + String(centiseconds % 100).padStart(2, '0');
 }
 
-export function buildReport({ input, hasOutput, originalDuration, outputDuration, cuts, options, unconfirmedSpeech }) {
+export function buildReport({ input, hasOutput, originalDuration, outputDuration, cuts, options, unconfirmedSpeech,
+  detectMs, encodeMs, encoder }) {
   const source = html(pathToFileURL(input).href);
   const title = html(basename(input));
   const detector = options.detector === 'silero'
@@ -76,6 +77,8 @@ export function buildReport({ input, hasOutput, originalDuration, outputDuration
     <div><dt>元動画</dt><dd>${timecode(originalDuration)}</dd></div>
     <div><dt>短縮後</dt><dd>${timecode(outputDuration)}</dd></div>
     <div><dt>短縮時間</dt><dd>${timecode(Math.max(0, originalDuration - outputDuration))}（${cuts.length}箇所）</dd></div>
+    <div><dt>無言検出</dt><dd>${timecode(detectMs / 1000)}</dd></div>
+    <div><dt>書き出し</dt><dd>${encoder ? `${timecode(encodeMs / 1000)}（${html(encoder)}）` : 'なし'}</dd></div>
   </dl>
   <div class="players">${player('original', '元動画', source)}${hasOutput ? player('edited', '短縮後', './trimmed.mp4') : ''}</div>
   <section class="edits" aria-label="カット箇所">${hasOutput ? `<h2>カット箇所</h2>
