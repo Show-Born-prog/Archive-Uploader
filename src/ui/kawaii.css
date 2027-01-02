@@ -221,10 +221,6 @@ html, body { margin: 0; background: #f8fcff; }
   #archive-kawaii-v2 .au2-filter-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 145px), 1fr)); gap: 9px 12px; align-items: end; }
   #archive-kawaii-v2 .au2-setting-action { min-height: 25px; display: grid; align-items: center; }
   #archive-kawaii-v2 .au2-video-heading { display: flex; align-items: center; gap: 7px; margin-top: 7px; }
-  #archive-kawaii-v2 button[data-video-help] {
-    width: 20px; min-height: 20px; padding: 0; border-radius: 50%; box-shadow: none;
-    color: var(--blue-deep); font: bold 15px/1 Georgia, serif; cursor: help;
-  }
   #archive-kawaii-v2 #au2-video-hint {
     position: fixed; z-index: 5; width: min(452px, 100vw - 24px); max-height: calc(100dvh - 24px);
     overflow: auto; padding: 11px 14px; background: var(--paper); border: 1px solid var(--line);
@@ -472,7 +468,7 @@ html, body { margin: 0; background: #f8fcff; }
 #archive-kawaii-v2 .au2-source-fields { grid-template-columns: minmax(0, 1fr) 112px; }
 #archive-kawaii-v2 .au2-source-channel-field { position: relative; }
 #archive-kawaii-v2 .au2-source-channel-field .au2-field-caption { display: flex; align-items: center; gap: 5px; }
-#archive-kawaii-v2 button[data-youtube-channel-help] {
+#archive-kawaii-v2 button.au2-help-button {
   flex: none;
   width: 16px;
   min-height: 16px;
@@ -484,7 +480,7 @@ html, body { margin: 0; background: #f8fcff; }
   line-height: 1;
   cursor: help;
 }
-#archive-kawaii-v2 button[data-youtube-channel-help]:focus-visible { outline-offset: 0; }
+#archive-kawaii-v2 button.au2-help-button:focus-visible { outline-offset: 0; }
 #archive-kawaii-v2 .au2-channel-hint {
   position: absolute;
   z-index: 3;
