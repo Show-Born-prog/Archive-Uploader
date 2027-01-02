@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { cpus } from 'node:os';
 import { access, stat, unlink } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
-import { AppError, defaultSource, editSettings, findSource, hasApprovedScope, makeStore, matchesPreview, messageFor, project, runTool, saveSourceDraft, windowsPowerShell, withSource } from './app-store.mjs';
+import { AppError, defaultSource, editSettings, findSource, hasApprovedScope, makeStore, matchesPreview, messageFor, project, readJson, replaceFile, runTool, saveSourceDraft, windowsPowerShell, withSource } from './app-store.mjs';
 import { checkArchives, cutMedia, postArchiveUrl, publicState, runScheduledSources, withProgress } from './archive-run.mjs';
 import { cleanupPostedArchives, hasCleanupPending } from './archive-cleanup.mjs';
 import { twitchClient } from './twitch.mjs';
@@ -69,19 +69,32 @@ function saveSourceSchedule(settings, source, enabled) {
 const toolChecks = [['FFmpeg', 'ffmpeg.exe', '-version', 'yt-dlp.FFmpeg'], ['ffprobe', 'ffprobe.exe', '-version', 'yt-dlp.FFmpeg'],
   ['yt-dlp', 'yt-dlp.exe', '--version', 'yt-dlp.yt-dlp']];
 
-async function environment() {
+async function benchmarkDevices(version, cpu, refresh) {
+  const file = join(store.root, 'encoder-benchmarks.json');
+  const key = JSON.stringify([1, version, cpu, cpus().length]);
+  const saved = refresh ? null : await readJson(file, null).catch(() => null);
+  const reusable = saved?.key === key && Array.isArray(saved.encoders) && Date.now() - saved.time < 7 * 86400000;
+  const encoders = await probeEncoders(runTool, undefined, reusable ? saved.encoders : []);
+  const time = reusable ? saved.time : Date.now();
+  await replaceFile(file, JSON.stringify({ key, time, encoders })).catch(() => {});
+  return encoders;
+}
+
+async function environment({ refresh = false, toolsOnly = false } = {}) {
   const tools = await Promise.all(toolChecks.map(async ([name, executable, arg]) => {
     const result = await runTool(executable, [arg]).catch(() => null);
     return { name, ready: result?.code === 0, version: result?.code === 0 ? result.stdout.split(/\r?\n/)[0].split(' Copyright')[0] : null };
   }));
   const silero = (await Promise.all(['.cache/silero_vad.onnx', 'node_modules/onnxruntime-node/package.json'].map((path) =>
     access(join(project, path)).then(() => true, () => false)))).every(Boolean);
-  const encoders = tools.find(tool => tool.name === 'FFmpeg').ready ? await probeEncoders(runTool) : [];
-  return { node: process.version, tools, silero, encoders, cpu: cpus()[0]?.model.trim() || 'CPU' };
+  const ffmpeg = tools.find(tool => tool.name === 'FFmpeg');
+  const cpu = cpus()[0]?.model.trim() || 'CPU';
+  const encoders = ffmpeg.ready && !toolsOnly ? await benchmarkDevices(ffmpeg.version, cpu, refresh) : [];
+  return { node: process.version, tools, silero, encoders, cpu };
 }
 
 async function installTools({ silero }) {
-  const { tools, silero: sileroReady } = await environment();
+  const { tools, silero: sileroReady } = await environment({ toolsOnly: true });
   const packages = new Set(toolChecks.filter(([name]) => !tools.find((tool) => tool.name === name).ready).map((tool) => tool[3]));
   for (const id of packages) {
     const result = await runTool('winget.exe', ['install', '--exact', '--id', id, '--source', 'winget',

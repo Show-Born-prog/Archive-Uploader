@@ -6,11 +6,12 @@ import { hasCompleteVideo } from './media-info.mjs';
 import { listVods, twitchClient, vodFilter } from './twitch.mjs';
 import { listYouTubeArchives, uploadVideo, youtubeClient } from './youtube.mjs';
 
-export async function cutMedia(input, output, edit, progress) {
+export async function cutMedia(input, output, edit, progress, uploadRate = 0) {
   const detectorOption = edit.detector === 'silero' ? `--speech-threshold=${edit.speechThreshold}` : `--noise-db=${edit.noiseDb}`;
   const result = await runTool(process.execPath, [join(project, 'silence-cut.mjs'), '--json', '--output-dir', output,
     `--encoder=${edit.encoder ?? 'auto'}`, `--mode=${edit.processingMode ?? 'balanced'}`, `--detector=${edit.detector}`,
     detectorOption, `--min-silence=${edit.minSilence}`, `--keep=${edit.keep}`, '--', input], {
+    env: { ...process.env, ARCHIVE_UPLOADER_UPLOAD_RATE: String(uploadRate) },
     onLine: progress && ((line) => {
       const match = /^ARCHIVE_RENDER (h264_nvenc|h264_qsv|h264_amf|libx264) (\S+)$/.exec(line);
       if (match) progress(Number(match[2]), match[1]);
@@ -56,7 +57,18 @@ export async function withProgress(target, persist, work, timeField) {
   finally { recordTime(); await pending; target.progress = null; }
 }
 
-async function processJob(job, store, client, edit, persist, mark, dependencies) {
+// Median of recent completed transfers, in bytes/ms. No network speed test.
+export function recentUploadRate(jobs) {
+  const rates = Object.values(jobs).filter(job => job.status === 'posted' && job.postedAt &&
+    Number.isFinite(job.uploadBytes) && job.uploadBytes > 0 && Number.isFinite(job.uploadMs) && job.uploadMs > 0)
+    .sort((a, b) => b.postedAt.localeCompare(a.postedAt)).slice(0, 5)
+    .map(job => job.uploadBytes / job.uploadMs).sort((a, b) => a - b);
+  if (!rates.length) return 0;
+  const mid = Math.floor(rates.length / 2);
+  return rates.length % 2 ? rates[mid] : (rates[mid - 1] + rates[mid]) / 2;
+}
+
+async function processJob(job, store, client, edit, persist, mark, dependencies, jobs) {
   if ((job.destinationId && job.destinationId !== client.channel.id) || (job.upload && job.upload.channelId !== client.channel.id)) {
     throw new AppError('この動画は別のYouTubeチャンネルへの投稿処理が始まっています。元のチャンネルに再接続してください。');
   }
@@ -76,12 +88,13 @@ async function processJob(job, store, client, edit, persist, mark, dependencies)
     job.edit = null;
     await advance('edit');
     job.edit = await withProgress(job, persist, (progress) =>
-      (dependencies.cut ?? cutMedia)(job.original, join(store.root, 'media', job.id, 'edits'), edit, progress));
+      (dependencies.cut ?? cutMedia)(job.original, join(store.root, 'media', job.id, 'edits'), edit, progress, recentUploadRate(jobs)));
     await persist();
   }
   await advance('upload');
   job.videoId = await withProgress(job, persist, (progress) =>
     (dependencies.upload ?? uploadVideo)(client, job, store.cipher, persist, progress), 'uploadMs');
+  if (job.upload?.size) job.uploadBytes = job.upload.size;
   Object.assign(job, { upload: null, status: 'posted', destinationId: client.channel.id, postedAt: now() });
 }
 
@@ -105,7 +118,7 @@ export async function postArchiveUrl(store, input, dependencies = {}) {
   await persist();
   try {
     const client = await (dependencies.youtube ?? (() => connectedYouTube(store, account)))();
-    await processJob(job, store, client, job.editSettings, persist, persist, dependencies);
+    await processJob(job, store, client, job.editSettings, persist, persist, dependencies, state.jobs);
   } catch (error) {
     Object.assign(job, { status: 'failed', error: messageFor(error) });
   }
@@ -187,7 +200,7 @@ export async function checkArchives(store, mode, dependencies = {}) {
       for (const job of queue) {
         job.error = null;
         try {
-          await processJob(job, store, client, job.editSettings ?? settings.edit, persist, markRun, dependencies);
+          await processJob(job, store, client, job.editSettings ?? settings.edit, persist, markRun, dependencies, state.jobs);
           run.posted++;
         } catch (error) {
           job.status = 'failed';
@@ -261,7 +274,7 @@ export function publicState({ categoryCache, jobs, urlJobId, ...state }, busy) {
   if (urlJob && !busy && ['connect', 'download', 'edit', 'upload'].includes(urlJob.status)) {
     Object.assign(urlJob, { status: 'failed', error: '前回の処理が途中で終了しました。同じURLで再開できます。' });
   }
-  return { ...state, activeProgress: busy ? jobs[state.run?.jobId]?.progress ?? null : null,
+  return { ...state, uploadRate: recentUploadRate(jobs), activeProgress: busy ? jobs[state.run?.jobId]?.progress ?? null : null,
     urlJob, jobs: Object.values(jobs).filter((entry) => !entry.source || entry.channel)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map(publicJob) };
 }

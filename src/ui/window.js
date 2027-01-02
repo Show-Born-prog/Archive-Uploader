@@ -1,4 +1,5 @@
 import { createRunner } from './runner.js';
+import { rankEncoders } from './encoder-ranking.mjs';
 
 const root = document.querySelector('#archive-kawaii-v2');
 const get = selector => root.querySelector(selector);
@@ -460,13 +461,22 @@ function renderDevice() {
     option.disabled = !supported;
   }
   const selected = field.value;
-  const gpu = selected === 'auto' ? available[0] : available.find(item => item.codec === selected);
+  const gpu = available.find(item => item.codec === selected);
   const cpu = environment?.cpu ?? 'CPU';
   let device = gpu?.device ?? cpu;
   if (bootstrap || errors.environment) device = '動作環境を確認してください';
-  else if (!environment || operation?.action === 'environment') device = '確認中…';
+  else if (!environment || operation?.action === 'environment') device = 'CPU・GPU の性能を確認中…';
   else if (!environment.tools.some(tool => tool.name === 'FFmpeg' && tool.ready)) device = 'FFmpeg 未導入';
-  else if (selected !== 'cpu' && !gpu) device = `GPU を使用できないため CPU（${cpu}）`;
+  else if (selected === 'auto') {
+    const mode = forms.cut.elements.processingMode.value;
+    const best = rate => {
+      const [first] = rankEncoders(available, mode, rate);
+      return !first || first.codec === 'libx264' ? cpu : first.device;
+    };
+    const local = best(0);
+    const post = best(snapshot?.state.uploadRate);
+    device = local === post ? local : `試し切り　${local}\n投稿　　　${post}`;
+  } else if (selected !== 'cpu' && !gpu) device = `指定した GPU を使用できないため CPU（${cpu}）`;
   text(get('[data-device]'), device);
 }
 
@@ -758,11 +768,49 @@ pickerArea.addEventListener('focusout', event => {
 document.addEventListener('pointerdown', event => {
   if (!sourceChoices.hidden && !pickerArea.contains(event.target)) showSourceChoices(false);
 });
+const videoHelp = get('[data-video-help]');
+const videoHint = get('#au2-video-hint');
+let hideHintTimer;
+function showVideoHint() {
+  clearTimeout(hideHintTimer);
+  videoHint.hidden = false;
+  const anchor = videoHelp.getBoundingClientRect();
+  const height = videoHint.offsetHeight;
+  const top = anchor.top >= height + 16 ? anchor.top - height - 4 : anchor.bottom + 4;
+  videoHint.style.top = `${Math.max(12, Math.min(top, innerHeight - height - 12))}px`;
+  videoHint.style.left = `${Math.max(12, Math.min(anchor.left - 8, innerWidth - videoHint.offsetWidth - 12))}px`;
+}
+function hideVideoHint() {
+  clearTimeout(hideHintTimer);
+  videoHint.hidden = true;
+}
+videoHelp.addEventListener('pointerenter', showVideoHint);
+videoHelp.addEventListener('focus', showVideoHint);
+videoHelp.addEventListener('click', showVideoHint);
+videoHelp.addEventListener('blur', hideVideoHint);
+videoHint.addEventListener('pointerenter', () => clearTimeout(hideHintTimer));
+for (const element of [videoHelp, videoHint]) {
+  element.addEventListener('pointerleave', () => {
+    if (!videoHelp.matches(':focus-visible')) hideHintTimer = setTimeout(hideVideoHint, 150);
+  });
+}
+get('.au2-content').addEventListener('scroll', event => {
+  if (videoHint.hidden) return;
+  const area = event.currentTarget.getBoundingClientRect();
+  const anchor = videoHelp.getBoundingClientRect();
+  if (videoHelp.matches(':focus-visible') && anchor.top >= area.top && anchor.bottom <= area.bottom) showVideoHint();
+  else hideVideoHint();
+});
+window.addEventListener('resize', hideVideoHint);
 const channelHelpField = youtubeChannelHelp.closest('.au2-field');
 for (const event of ['pointerenter', 'focus']) {
   youtubeChannelHelp.addEventListener(event, () => channelHelpField.removeAttribute('data-help-dismissed'));
 }
 document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !videoHint.hidden) {
+    hideVideoHint();
+    event.preventDefault();
+  }
   if (event.key === 'Escape' && getComputedStyle(youtubeChannelHint).visibility === 'visible') {
     channelHelpField.setAttribute('data-help-dismissed', '');
     event.preventDefault();

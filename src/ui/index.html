@@ -68,7 +68,19 @@
               <span class="au2-field-control"><input name="keep" type="number" min="0.2" max="600" step="0.1" required /></span>
             </label>
           </div>
-          <h2 class="au2-video-heading">動画処理</h2>
+          <h2 class="au2-video-heading">動画処理
+            <button type="button" data-video-help aria-label="動画処理のヘルプ" aria-describedby="au2-video-hint">i</button>
+          </h2>
+          <div id="au2-video-hint" role="tooltip" hidden>
+            <strong>エンコード方式</strong>
+            <p>自動選択では、PCのCPU・GPUの性能を測定し、処理モードに適した方式を選びます。</p>
+            <strong>処理モード</strong>
+            <ul>
+              <li><strong>高画質</strong>　画質と圧縮効率を優先します。</li>
+              <li><strong>バランス</strong>　画質・処理速度・容量のバランスを重視します。</li>
+              <li><strong>高速</strong>　処理時間の短縮を優先します。</li>
+            </ul>
+          </div>
           <div class="au2-fields">
             <label class="au2-field">
               <span class="au2-field-caption">エンコード方式</span>

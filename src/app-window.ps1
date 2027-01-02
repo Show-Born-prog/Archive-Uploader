@@ -46,7 +46,7 @@ $form.Controls.Add($view)
 
 function Send-View([string] $type, $data) {
     if ($type -eq 'environment') {
-        $script:encoderOrder = (@($data.encoders | ForEach-Object { $_.codec }) + 'cpu') -join ','
+        $script:encoderBenchmarks = ConvertTo-Json -InputObject @($data.encoders) -Depth 6 -Compress
     }
     if ($script:ready) {
         $json = @{ type = $type; data = $data } | ConvertTo-Json -Depth 24 -Compress
@@ -83,8 +83,8 @@ function Launch-Engine([string] $action, $payload) {
     $start = [Diagnostics.ProcessStartInfo]::new($shell)
     $start.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Action {1}' -f (Join-Path $PSScriptRoot 'app-command.ps1'), $action
     $start.EnvironmentVariables['ARCHIVE_UPLOADER_DATA'] = $storage
-    if ($script:encoderOrder -and $action -in @('trial', 'check', 'post-archive-url')) {
-        $start.EnvironmentVariables['ARCHIVE_UPLOADER_ENCODERS'] = $script:encoderOrder
+    if ($script:encoderBenchmarks -and $action -in @('trial', 'check', 'post-archive-url')) {
+        $start.EnvironmentVariables['ARCHIVE_UPLOADER_BENCHMARKS'] = $script:encoderBenchmarks
     }
     Start-ProcessReader $start $payload $action
 }
@@ -369,7 +369,7 @@ $view.Add_CoreWebView2InitializationCompleted({
                     if ($script:bootstrap) { Start-Operation 'install-node' $payload }
                     else { Start-Operation 'install-tools' $payload }
                 }
-                'environment' { if (-not $script:bootstrap) { Start-Operation 'environment' $null } }
+                'environment' { if (-not $script:bootstrap) { Start-Operation 'environment' @{ refresh = $true } } }
                 { $_ -in @('save-source', 'delete-source', 'save-edit', 'save-twitch', 'set-auto', 'check', 'approve-preview', 'trial',
                     'post-archive-url', 'connect-youtube', 'confirm-youtube', 'disconnect-youtube') } {
                     if (-not $script:bootstrap) { Start-Operation $message.action $payload }

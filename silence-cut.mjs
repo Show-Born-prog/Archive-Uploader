@@ -124,7 +124,7 @@ async function render(input, output, [videoFilter, audioFilter], media, cuts, ou
     ...(progress ? ['-progress', 'pipe:1', '-nostats'] : []), ...localInput, '-i', input,
     '-map', `0:${media.video.index}`, '-map', `0:${media.audio.index}`,
     '-/filter:v', videoFilter, '-/filter:a', audioFilter, '-fps_mode', 'vfr', '-enc_time_base:v', '1:90000'];
-  const encoders = await encoderOrder(options.encoder, runTool);
+  const encoders = await encoderOrder(options.encoder, options.processingMode, runTool);
   return encodeVideo(encoders, media.video, output, async (codec, settings, init) => {
     if (progress) progress(0, codec);
     else console.log(`書き出し中 (${codec})`);

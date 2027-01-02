@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkArchives, cutMedia, postArchiveUrl, publicState, runScheduledSources, withProgress } from '../src/archive-run.mjs';
+import { checkArchives, cutMedia, postArchiveUrl, publicState, recentUploadRate, runScheduledSources, withProgress } from '../src/archive-run.mjs';
 import { downloadArchive, inspectArchive, parseArchiveUrl } from '../src/archive-source.mjs';
 import { AppError, editSettings, firstSourceId, hasApprovedScope, makeStore, matchesPreview, runTool, saveSourceDraft, scopeOf, sourceSettings, withSource } from '../src/app-store.mjs';
 import { probeMedia, requireVideoEnd } from '../src/media-info.mjs';
@@ -33,35 +33,87 @@ async function scratch(t) {
 
 const hd = { width: 1920, height: 1080, avg_frame_rate: '60000/1001', bit_rate: '9500000' };
 
-test('startup ranks working GPUs by measured encoding time, not vendor or device listing', async () => {
-  const devices = await probeEncoders(async (tool, args, { onLine, signal }) => {
+test('startup measures completed CPU and GPU encodes and rechecks cached devices without rescoring', async () => {
+  const attempts = [];
+  let intel = 'Intel(R) Graphics';
+  const run = async (tool, args, { onLine, signal }) => {
+    if (args.includes('-lavfi')) return { code: 0, stdout: 'frame=120', stderr: 'SSIM Y:0.993 All:0.995 (23)' };
+    const codec = args[args.indexOf('-c:v') + 1];
+    const frames = args[args.indexOf('-frames:v') + 1];
+    attempts.push([codec, frames]);
     assert.equal(tool, 'ffmpeg');
     assert.ok(signal && args.includes('testsrc2=s=1920x1080:r=60'));
-    const codec = args[args.indexOf('-c:v') + 1];
-    const success = seconds => ({ code: 0, stdout: 'frame=120\nprogress=end', stderr: `bench: rtime=${seconds}s` });
-    if (codec === 'h264_nvenc') {
-      onLine('[ GPU #0 - < NVIDIA Example > has Compute SM 9.0 ]');
-      return success(0.5);
-    }
+    if (codec === 'h264_amf') return { code: 0, stdout: 'frame=0' };
+    if (codec === 'h264_nvenc') onLine('[ GPU #0 - < NVIDIA Example > has Compute SM 9.0 ]');
     if (codec === 'h264_qsv') {
       assert.equal(args[args.indexOf('-pix_fmt') + 1], 'nv12');
-      onLine('Using device 8086:1234 (Intel(R) Graphics).');
-      return success(0.25);
+      onLine(`Using device 8086:1234 (${intel}).`);
     }
-    return { ...success(0.1), stdout: 'frame=0' };
-  });
-  assert.deepEqual(devices, [
-    { codec: 'h264_qsv', device: 'Intel(R) Graphics', ms: 250 },
-    { codec: 'h264_nvenc', device: 'NVIDIA Example', ms: 500 }
-  ]);
-  const detected = 'h264_qsv,h264_nvenc,cpu';
-  assert.deepEqual(await encoderOrder('auto', null, detected), ['h264_qsv', 'h264_nvenc']);
-  assert.deepEqual(await encoderOrder('h264_nvenc', null, detected), ['h264_nvenc']);
-  assert.deepEqual(await encoderOrder('h264_amf', null, detected), []);
-  assert.deepEqual(await encoderOrder('cpu', null, detected), []);
-  assert.deepEqual(await encoderOrder('auto', null, 'cpu'), []);
+    return { code: 0, stdout: `frame=1\ntotal_size=1\nframe=${frames}\ntotal_size=1000\nprogress=end`, stderr: 'bench: rtime=0.500s' };
+  };
+  const devices = await probeEncoders(run);
+  assert.deepEqual(devices.map(d => d.device), ['NVIDIA Example', intel, 'CPU']);
+  const measured = { ms: 500, bytes: 1000, ssim: 0.995 };
+  for (const { samples } of devices) {
+    assert.deepEqual(samples, { balanced: measured, quality: measured, speed: { ...measured, ssim: null } });
+  }
+  attempts.length = 0;
+  assert.deepEqual(await probeEncoders(run, undefined, devices), devices);
+  assert.deepEqual(attempts.filter(([codec]) => codec !== 'h264_amf').map(([, frames]) => frames), ['3', '3', '3']);
+  intel = 'Intel replacement';
+  attempts.length = 0;
+  assert.equal((await probeEncoders(run, undefined, devices))[1].device, intel);
+  assert.deepEqual(attempts.filter(([codec]) => codec === 'h264_qsv').map(([, frames]) => frames), ['3', '120', '120', '240']);
   assert.deepEqual(await probeEncoders(async () => { throw new Error('no driver'); }), []);
   assert.deepEqual(await probeEncoders(async () => ({ code: 1, stdout: 'frame=120' })), []);
+});
+
+test('automatic ranking accounts for quality, size, time and optional transfer history per mode', async () => {
+  const candidate = (codec, sample) => ({ codec, samples: { quality: sample, balanced: sample, speed: sample } });
+  const cpu = candidate('libx264', { ms: 600, bytes: 900, ssim: 0.992 });
+  const gpu = candidate('h264_nvenc', { ms: 200, bytes: 1500, ssim: 0.99 });
+  const detected = JSON.stringify([gpu, cpu]);
+  const order = (mode, rate = 0) => encoderOrder('auto', mode, null, detected, rate);
+  const cpuFirst = ['libx264', 'h264_nvenc'];
+  const gpuFirst = ['h264_nvenc', 'libx264'];
+  assert.deepEqual(await order('quality'), cpuFirst);
+  assert.deepEqual(await order('balanced'), gpuFirst);
+  assert.deepEqual(await order('speed'), gpuFirst);
+  assert.deepEqual(await order('speed', 1), cpuFirst);
+  assert.deepEqual(await order('balanced', 1), cpuFirst);
+  assert.deepEqual(await order('speed', 50), gpuFirst);
+  assert.deepEqual(await encoderOrder('h264_nvenc', 'quality', null, detected), gpuFirst);
+  assert.deepEqual(await encoderOrder('cpu', 'speed', null, detected), ['libx264']);
+  assert.deepEqual(await encoderOrder('h264_amf', 'speed', null, detected), ['libx264']);
+  assert.deepEqual(await encoderOrder('auto', 'balanced', null, '[]'), ['libx264']);
+  cpu.samples.speed.ms = 100;
+  assert.deepEqual(await encoderOrder('auto', 'speed', null, JSON.stringify([gpu, cpu]), 0), cpuFirst);
+  gpu.samples.quality.ssim = 0.999;
+  assert.deepEqual(await encoderOrder('auto', 'quality', null, JSON.stringify([gpu, cpu]), 0), gpuFirst);
+  gpu.samples.quality.ssim = null;
+  assert.deepEqual(await encoderOrder('auto', 'balanced', null, JSON.stringify([gpu, cpu]), 0), cpuFirst);
+});
+
+test('only the five most recent completed transfers with measurements contribute to the median', () => {
+  const jobs = [{ status: 'posted', postedAt: '2026-03-01' },
+    { status: 'failed', postedAt: '2026-03-01', uploadBytes: 900, uploadMs: 2 },
+    { status: 'posted', postedAt: '2026-03-02', uploadBytes: 900, uploadMs: 0 }];
+  assert.equal(recentUploadRate(jobs), 0);
+  for (const [day, rate] of [1, 20, 50, 10, 90, 30].entries()) {
+    jobs.push({ status: 'posted', postedAt: `2026-02-0${day + 1}`, uploadBytes: rate * 1000, uploadMs: 1000 });
+  }
+  assert.equal(recentUploadRate(jobs.reverse()), 30);
+  assert.equal(recentUploadRate(jobs.slice(0, 2)), 60);
+});
+
+test('an automatic CPU-first choice can retry on GPU without running CPU twice', async (t) => {
+  const attempts = [];
+  const output = join(await scratch(t), 'rendering.mp4');
+  await assert.rejects(encodeVideo(['libx264', 'h264_amf'], hd, output, async codec => {
+    attempts.push(codec);
+    throw new Error(codec);
+  }), /h264_amf/);
+  assert.deepEqual(attempts, ['libx264', 'h264_amf']);
 });
 
 test('hardware retries follow the detected order and retain the processing mode on CPU fallback', async (t) => {
@@ -719,6 +771,7 @@ test('URL posting uses the chosen settings and channel, and resumes without a se
   await postArchiveUrl(store, input, dependencies);
   const state = publicState(await store.state());
   assert.equal(state.urlJob.videoId, 'TestVid0123');
+  assert.equal((await store.state()).jobs[`youtube-${videoId}`].uploadBytes, 32);
   assert.ok(state.urlJob.downloadMs >= 0 && state.urlJob.uploadMs >= 0);
   assert.deepEqual(state.jobs, []);
   assert.equal(state.run, null);
@@ -736,16 +789,23 @@ test('a pending job with a truncated saved edit is rendered again before upload'
   await writeFile(original, 'original media');
   await writeFile(oldEdit, 'incomplete media');
   state.jobs[id] = { id, original, edit: { media: oldEdit } };
+  state.jobs['123'] = { id: '123', status: 'posted', postedAt: '2026-01-01', updatedAt: '2026-01-01',
+    uploadBytes: 900000, uploadMs: 1000 };
   await store.saveState(state);
 
   const media = join(store.root, 'complete.mp4');
   await postArchiveUrl(store, input, {
     youtube: async () => ({ channel: destination }),
     validateMedia: async (path) => path === original,
-    cut: async (path) => { assert.equal(path, original); return { media }; },
+    cut: async (path, _directory, _edit, _progress, rate) => {
+      assert.equal(path, original);
+      assert.equal(rate, 900);
+      return { media };
+    },
     upload: async (_client, job) => { assert.equal(job.edit.media, media); return videoId; }
   });
   assert.equal((await store.state()).jobs[id].videoId, videoId);
+  assert.equal(publicState(await store.state()).uploadRate, 900);
 });
 
 test('manually submitting an already posted Twitch archive reuses the scheduled result', async (t) => {
