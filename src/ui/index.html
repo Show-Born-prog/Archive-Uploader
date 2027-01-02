@@ -35,16 +35,27 @@
       <section class="au2-columns" data-panel="cut" id="au2-cut" aria-label="無言カット">
         <form class="au2-column" data-form="cut">
           <h2>短縮する無言の設定</h2>
-          <label class="au2-field">
-            <span class="au2-field-caption">検出方法</span>
-            <span class="au2-field-control">
-              <select name="detector" data-detector>
-                <option value="volume">音量</option>
-                <option value="silero">Silero（BGMのある動画）</option>
-              </select>
-            </span>
-          </label>
+          <div class="au2-fields">
+            <label class="au2-field">
+              <span class="au2-field-caption">検出方法</span>
+              <span class="au2-field-control">
+                <select name="detector" data-detector>
+                  <option value="volume">音量</option>
+                  <option value="silero">Silero（BGMあり）</option>
+                </select>
+              </span>
+            </label>
+            <label class="au2-field" data-threshold="volume">
+              <span class="au2-field-caption">音量のしきい値（dBFS）</span>
+              <span class="au2-field-control"><input name="noiseDb" type="number" min="-100" max="-1" step="1" required /></span>
+            </label>
+            <label class="au2-field" data-threshold="silero" hidden>
+              <span class="au2-field-caption">発話のしきい値</span>
+              <span class="au2-field-control"><input name="speechThreshold" type="number" min="0.01" max="0.99" step="0.01" required /></span>
+            </label>
+          </div>
           <div class="au2-setting-action">
+            <p data-threshold-note>小さな声が切れるときは値を下げます。</p>
             <p data-detector-help hidden>Silero 未導入 <button type="button" class="au2-text-button" data-action="environment">動作環境へ</button></p>
           </div>
           <div class="au2-fields">
@@ -57,26 +68,32 @@
               <span class="au2-field-control"><input name="keep" type="number" min="0.2" max="600" step="0.1" required /></span>
             </label>
           </div>
-          <div class="au2-threshold">
-            <label class="au2-field" data-threshold="volume">
-              <span class="au2-field-caption">音量のしきい値（dBFS）</span>
-              <span class="au2-field-control"><input name="noiseDb" type="number" min="-100" max="-1" step="1" required /></span>
+          <h2 class="au2-video-heading">動画処理</h2>
+          <div class="au2-fields">
+            <label class="au2-field">
+              <span class="au2-field-caption">エンコード方式</span>
+              <span class="au2-field-control">
+                <select name="encoder">
+                  <option value="auto">自動選択（推奨）</option>
+                  <option value="h264_nvenc" hidden>NVIDIA NVENC</option>
+                  <option value="h264_qsv" hidden>Intel QSV</option>
+                  <option value="h264_amf" hidden>AMD AMF</option>
+                  <option value="cpu">CPU のみ（x264）</option>
+                </select>
+              </span>
             </label>
-            <label class="au2-field" data-threshold="silero" hidden>
-              <span class="au2-field-caption">発話のしきい値</span>
-              <span class="au2-field-control"><input name="speechThreshold" type="number" min="0.01" max="0.99" step="0.01" required /></span>
+            <label class="au2-field">
+              <span class="au2-field-caption">処理モード</span>
+              <span class="au2-field-control">
+                <select name="processingMode">
+                  <option value="quality">高画質</option>
+                  <option value="balanced" selected>バランス</option>
+                  <option value="speed">高速</option>
+                </select>
+              </span>
             </label>
-            <p data-threshold-note>小さな声が切れるときは値を下げます。</p>
           </div>
-          <label class="au2-field">
-            <span class="au2-field-caption">映像の書き出し</span>
-            <span class="au2-field-control">
-              <select name="encoder">
-                <option value="auto">自動（NVIDIA NVENC 優先）</option>
-                <option value="cpu">CPU のみ（x264）</option>
-              </select>
-            </span>
-          </label>
+          <p class="au2-device">使用デバイス　<span data-device aria-live="polite">確認中…</span></p>
           <div><button type="submit" class="au2-primary">無言カット設定を保存</button></div>
         </form>
 

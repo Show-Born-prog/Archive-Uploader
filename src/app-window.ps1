@@ -45,6 +45,9 @@ $view.CreationProperties.UserDataFolder = Join-Path $storage 'webview'
 $form.Controls.Add($view)
 
 function Send-View([string] $type, $data) {
+    if ($type -eq 'environment') {
+        $script:encoderOrder = (@($data.encoders | ForEach-Object { $_.codec }) + 'cpu') -join ','
+    }
     if ($script:ready) {
         $json = @{ type = $type; data = $data } | ConvertTo-Json -Depth 24 -Compress
         $view.CoreWebView2.PostWebMessageAsJson($json)
@@ -80,6 +83,9 @@ function Launch-Engine([string] $action, $payload) {
     $start = [Diagnostics.ProcessStartInfo]::new($shell)
     $start.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Action {1}' -f (Join-Path $PSScriptRoot 'app-command.ps1'), $action
     $start.EnvironmentVariables['ARCHIVE_UPLOADER_DATA'] = $storage
+    if ($script:encoderOrder -and $action -in @('trial', 'check', 'post-archive-url')) {
+        $start.EnvironmentVariables['ARCHIVE_UPLOADER_ENCODERS'] = $script:encoderOrder
+    }
     Start-ProcessReader $start $payload $action
 }
 

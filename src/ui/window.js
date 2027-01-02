@@ -5,7 +5,9 @@ const get = selector => root.querySelector(selector);
 const action = name => get(`[data-action="${name}"]`);
 const forms = Object.fromEntries([...root.querySelectorAll('[data-form]')].map(form => [form.dataset.form, form]));
 const sourceFields = ['platform', 'channel', 'keywords', 'categories', 'days', 'time'];
-const editFields = ['detector', 'noiseDb', 'minSilence', 'keep', 'speechThreshold', 'encoder'];
+const editFields = ['detector', 'noiseDb', 'minSilence', 'keep', 'speechThreshold', 'encoder', 'processingMode'];
+const encoderLabels = { h264_nvenc: 'GPU書き出し（NVENC）', h264_amf: 'GPU書き出し（AMF）',
+  h264_qsv: 'GPU書き出し（QSV）', libx264: 'CPU書き出し（x264）' };
 const sourcePicker = get('[data-source-picker]');
 const sourceChoices = get('#au2-source-choices');
 const sourcePickerLabel = get('[data-source-label]');
@@ -245,7 +247,7 @@ function resultText(element, caption, failed, { edit, downloadMs, uploadMs } = {
   add('取得', downloadMs);
   add('無言検出', edit?.detectMs);
   if (edit?.encoder === null) times.push('書き出しなし');
-  else if (edit?.encoder) add(edit.encoder === 'h264_nvenc' ? 'GPU書き出し（NVENC）' : 'CPU書き出し（x264）', edit.encodeMs);
+  else if (edit?.encoder) add(encoderLabels[edit.encoder] ?? '書き出し', edit.encodeMs);
   add('投稿', uploadMs);
   element.toggleAttribute('data-failed', Boolean(failed));
   if (element.textContent === caption + times.join('')) return;
@@ -350,6 +352,7 @@ function renderEnvironment(busy) {
   action('install').toggleAttribute('data-needs-action', !action('install').disabled);
   action('check-environment').disabled = busy;
   get('[data-detector-help]').hidden = detector.value !== 'silero' || environment?.silero === true || !checked;
+  get('[data-threshold-note]').hidden = !get('[data-detector-help]').hidden;
 }
 
 function progressDetail(stage, progress, fallback) {
@@ -447,7 +450,28 @@ function renderAuto(dirty, busy, progress) {
   renderRows();
 }
 
+function renderDevice() {
+  const field = forms.cut.elements.encoder;
+  const available = environment?.encoders ?? [];
+  for (const option of field.options) {
+    if (!option.value.startsWith('h264_')) continue;
+    const supported = available.some(item => item.codec === option.value);
+    option.hidden = !supported && !option.selected;
+    option.disabled = !supported;
+  }
+  const selected = field.value;
+  const gpu = selected === 'auto' ? available[0] : available.find(item => item.codec === selected);
+  const cpu = environment?.cpu ?? 'CPU';
+  let device = gpu?.device ?? cpu;
+  if (bootstrap || errors.environment) device = '動作環境を確認してください';
+  else if (!environment || operation?.action === 'environment') device = '確認中…';
+  else if (!environment.tools.some(tool => tool.name === 'FFmpeg' && tool.ready)) device = 'FFmpeg 未導入';
+  else if (selected !== 'cpu' && !gpu) device = `GPU を使用できないため CPU（${cpu}）`;
+  text(get('[data-device]'), device);
+}
+
 function renderCut(busy) {
+  renderDevice();
   const silero = detector.value === 'silero';
   get('[data-threshold="volume"]').hidden = silero;
   get('[data-threshold="silero"]').hidden = !silero;

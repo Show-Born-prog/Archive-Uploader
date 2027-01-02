@@ -7,7 +7,7 @@ import { checkArchives, cutMedia, postArchiveUrl, publicState, runScheduledSourc
 import { downloadArchive, inspectArchive, parseArchiveUrl } from '../src/archive-source.mjs';
 import { AppError, editSettings, firstSourceId, hasApprovedScope, makeStore, matchesPreview, runTool, saveSourceDraft, scopeOf, sourceSettings, withSource } from '../src/app-store.mjs';
 import { probeMedia, requireVideoEnd } from '../src/media-info.mjs';
-import { encodeVideo, nvencBitrate } from '../src/video-encoder.mjs';
+import { encodeVideo, encoderOrder, hardwareBitrate, probeEncoders } from '../src/video-encoder.mjs';
 import { listVods } from '../src/twitch.mjs';
 import { connectYouTube, listYouTubeArchives, uploadVideo } from '../src/youtube.mjs';
 import { parseYouTubeChannel } from '../src/youtube-channel.mjs';
@@ -33,28 +33,75 @@ async function scratch(t) {
 
 const hd = { width: 1920, height: 1080, avg_frame_rate: '60000/1001', bit_rate: '9500000' };
 
-test('NVENC targets the video bitrate with a resolution and frame rate estimate for missing metadata', () => {
-  assert.equal(nvencBitrate(hd), 9500000);
-  assert.equal(nvencBitrate({ ...hd, bit_rate: '6000000' }), 6000000);
-  assert.equal(nvencBitrate({ ...hd, bit_rate: 'N/A', avg_frame_rate: '0/0' }), 4976640);
-  assert.ok(nvencBitrate({ ...hd, bit_rate: undefined, width: 1280, height: 720 }) < nvencBitrate(hd));
+test('startup ranks working GPUs by measured encoding time, not vendor or device listing', async () => {
+  const devices = await probeEncoders(async (tool, args, { onLine, signal }) => {
+    assert.equal(tool, 'ffmpeg');
+    assert.ok(signal && args.includes('testsrc2=s=1920x1080:r=60'));
+    const codec = args[args.indexOf('-c:v') + 1];
+    const success = seconds => ({ code: 0, stdout: 'frame=120\nprogress=end', stderr: `bench: rtime=${seconds}s` });
+    if (codec === 'h264_nvenc') {
+      onLine('[ GPU #0 - < NVIDIA Example > has Compute SM 9.0 ]');
+      return success(0.5);
+    }
+    if (codec === 'h264_qsv') {
+      assert.equal(args[args.indexOf('-pix_fmt') + 1], 'nv12');
+      onLine('Using device 8086:1234 (Intel(R) Graphics).');
+      return success(0.25);
+    }
+    return { ...success(0.1), stdout: 'frame=0' };
+  });
+  assert.deepEqual(devices, [
+    { codec: 'h264_qsv', device: 'Intel(R) Graphics', ms: 250 },
+    { codec: 'h264_nvenc', device: 'NVIDIA Example', ms: 500 }
+  ]);
+  const detected = 'h264_qsv,h264_nvenc,cpu';
+  assert.deepEqual(await encoderOrder('auto', null, detected), ['h264_qsv', 'h264_nvenc']);
+  assert.deepEqual(await encoderOrder('h264_nvenc', null, detected), ['h264_nvenc']);
+  assert.deepEqual(await encoderOrder('h264_amf', null, detected), []);
+  assert.deepEqual(await encoderOrder('cpu', null, detected), []);
+  assert.deepEqual(await encoderOrder('auto', null, 'cpu'), []);
+  assert.deepEqual(await probeEncoders(async () => { throw new Error('no driver'); }), []);
+  assert.deepEqual(await probeEncoders(async () => ({ code: 1, stdout: 'frame=120' })), []);
+});
+
+test('hardware retries follow the detected order and retain the processing mode on CPU fallback', async (t) => {
+  const output = join(await scratch(t), 'rendering.mp4');
+  for (const [mode, presets] of [['quality', ['quality', 'slow', 'p5', 'medium']],
+    ['balanced', ['balanced', 'medium', 'p4', 'fast']], ['speed', ['speed', 'veryfast', 'p2', 'veryfast']]]) {
+    const attempts = [];
+    const result = await encodeVideo(['h264_amf', 'h264_qsv', 'h264_nvenc'], hd, output, async (codec, args) => {
+      attempts.push([codec, args[1]]);
+      if (codec !== 'libx264') throw new Error('busy');
+      return 3;
+    }, mode);
+    assert.deepEqual(attempts.map(([codec]) => codec), ['h264_amf', 'h264_qsv', 'h264_nvenc', 'libx264']);
+    assert.deepEqual(attempts.map(([, preset]) => preset), presets);
+    assert.equal(result.encoder, 'libx264');
+  }
+});
+
+test('Hardware encoding targets the video bitrate with a resolution and frame rate estimate for missing metadata', () => {
+  assert.equal(hardwareBitrate(hd), 9500000);
+  assert.equal(hardwareBitrate({ ...hd, bit_rate: '6000000' }), 6000000);
+  assert.equal(hardwareBitrate({ ...hd, bit_rate: 'N/A', avg_frame_rate: '0/0' }), 4976640);
+  assert.ok(hardwareBitrate({ ...hd, bit_rate: undefined, width: 1280, height: 720 }) < hardwareBitrate(hd));
 });
 
 test('automatic encoding removes failed output before one CPU retry and reports the successful encoder', async (t) => {
   const output = join(await scratch(t), 'rendering.mp4');
   const calls = [];
-  const { encoder } = await encodeVideo('auto', hd, output, async (name, args) => {
+  const { encoder } = await encodeVideo(['h264_nvenc'], hd, output, async (name, args) => {
     calls.push([name, ...args]);
     await writeFile(output, name, { flag: 'wx' });
     if (name === 'h264_nvenc') throw new Error('NVENC failed');
   });
   assert.equal(encoder, 'libx264');
-  assert.deepEqual(calls, [['h264_nvenc', '-preset', 'p4', '-b:v', '9500000'], ['libx264', '-preset', 'fast', '-crf', '20']]);
+  assert.deepEqual(calls, [['h264_nvenc', '-preset', 'p4', '-b:v', '9500000', '-pix_fmt', 'yuv420p'], ['libx264', '-preset', 'fast', '-crf', '20', '-pix_fmt', 'yuv420p']]);
   assert.equal(await readFile(output, 'utf8'), encoder);
-  await assert.rejects(encodeVideo('auto', hd, output, async name => {
+  await assert.rejects(encodeVideo(['h264_nvenc'], hd, output, async name => {
     throw new Error(`${name}: No space left on device`);
   }), /h264_nvenc: No space/);
-  await assert.rejects(encodeVideo('cpu', hd, output, async name => {
+  await assert.rejects(encodeVideo([], hd, output, async name => {
     assert.equal(name, 'libx264');
     throw new Error('CPU failed');
   }), /CPU failed/);
@@ -62,7 +109,7 @@ test('automatic encoding removes failed output before one CPU retry and reports 
 
 test('a successful NVENC export finishes without running the CPU encoder', async (t) => {
   const output = join(await scratch(t), 'rendering.mp4');
-  const result = await encodeVideo('auto', hd, output, async (name) => {
+  const result = await encodeVideo(['h264_nvenc'], hd, output, async (name) => {
     assert.equal(name, 'h264_nvenc');
     return 36.08;
   });
@@ -82,10 +129,12 @@ test('cutMedia reports the actual encoder, times and unchanged media when no cut
   assert.equal(generated.code, 0, generated.stderr);
   for (const encoder of ['cpu', 'auto']) {
     const phases = [];
-    const result = await cutMedia(input, root, { ...edit, encoder }, (_, phase) => phases.push(phase));
+    const result = await cutMedia(input, root, { ...edit, encoder, processingMode: 'speed' }, (_, phase) => phases.push(phase));
     assert.equal(result.cuts, 1);
     assert.ok(result.detectMs > 0 && result.encodeMs > 0);
-    assert.equal(phases[0], encoder === 'auto' ? 'h264_nvenc' : 'libx264');
+    if (encoder === 'cpu') assert.deepEqual([...new Set(phases)], ['libx264']);
+    assert.equal(result.processingMode, 'speed');
+    assert.match(await readFile(result.report, 'utf8'), /高速/);
     assert.equal(phases.at(-1), result.encoder);
     assert.ok((await readFile(result.report, 'utf8')).includes(result.encoder));
     const { videoEnd, duration } = await probeMedia(result.media);
@@ -225,7 +274,9 @@ test('legacy scope, preview, run, edit settings and completed schedule slot are 
   assert.equal(settings.edit.noiseDb, -40);
   assert.equal(settings.edit.detector, 'volume');
   assert.equal(settings.edit.encoder, 'auto');
-  assert.throws(() => editSettings({ ...settings.edit, encoder: 'unknown' }), /書き出し/);
+  assert.equal(settings.edit.processingMode, 'balanced');
+  assert.throws(() => editSettings({ ...settings.edit, processingMode: 'unknown' }), /処理モード/);
+  assert.throws(() => editSettings({ ...settings.edit, encoder: 'unknown' }), /エンコード方式/);
   assert.equal(await readFile(join(root, 'settings.json'), 'utf8'), settingsJson);
   const state = await store.state();
   assert.deepEqual(state.sourceStates[firstSourceId], { preview, run: { ...run, sourceId: firstSourceId }, lastScheduledSlot });
@@ -625,7 +676,7 @@ test('URL posting uses the chosen settings and channel, and resumes without a se
   const store = makeStore(await scratch(t), cipher);
   await store.setAccount('youtube', { channel: destination }, { refreshToken: 'mock' });
   const input = { url: `https://youtu.be/${videoId}?t=15`, channelId: destination.id,
-    edit: { ...(await store.settings()).edit, minSilence: 8, encoder: 'cpu' } };
+    edit: { ...(await store.settings()).edit, minSilence: 8, encoder: 'cpu', processingMode: 'quality' } };
   let downloads = 0;
   let cuts = 0;
   let requests = 0;
@@ -653,6 +704,7 @@ test('URL posting uses the chosen settings and channel, and resumes without a se
       cuts++;
       assert.equal(edit.minSilence, 8);
       assert.equal(edit.encoder, 'cpu');
+      assert.equal(edit.processingMode, 'quality');
       await mkdir(directory, { recursive: true });
       const media = join(directory, 'trimmed.mp4');
       await writeFile(media, Buffer.alloc(32));

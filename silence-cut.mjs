@@ -5,7 +5,8 @@ import { parseArgs } from 'node:util';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { probeMedia, requireVideoEnd } from './src/media-info.mjs';
-import { encodeVideo } from './src/video-encoder.mjs';
+import { encodeVideo, encoderChoices, encoderOrder, processingModes } from './src/video-encoder.mjs';
+import { runTool } from './src/app-store.mjs';
 import { findSpeechGaps } from './src/silero.mjs';
 import { buildReport, timecode } from './src/report.mjs';
 
@@ -108,7 +109,7 @@ function cutExpression(cuts, position, boundary, during, outside) {
   return timeRange(0, cuts.length);
 }
 
-async function render(input, output, [videoFilter, audioFilter], media, cuts, outputSeconds, mode, progress) {
+async function render(input, output, [videoFilter, audioFilter], media, cuts, outputSeconds, options, progress) {
   const seconds = (tick) => tick / ticksPerSecond;
   const selectVideo = cutExpression(cuts, 't', seconds, () => 0, () => 1);
   const selectAudio = cutExpression(cuts, 'n', (tick) => tick, () => 0, () => 1);
@@ -123,10 +124,11 @@ async function render(input, output, [videoFilter, audioFilter], media, cuts, ou
     ...(progress ? ['-progress', 'pipe:1', '-nostats'] : []), ...localInput, '-i', input,
     '-map', `0:${media.video.index}`, '-map', `0:${media.audio.index}`,
     '-/filter:v', videoFilter, '-/filter:a', audioFilter, '-fps_mode', 'vfr', '-enc_time_base:v', '1:90000'];
-  return encodeVideo(mode, media.video, output, async (codec, settings) => {
+  const encoders = await encoderOrder(options.encoder, runTool);
+  return encodeVideo(encoders, media.video, output, async (codec, settings, init) => {
     if (progress) progress(0, codec);
     else console.log(`書き出し中 (${codec})`);
-    await run('ffmpeg', [...args, '-c:v', codec, ...settings, '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
+    await run('ffmpeg', [...init, ...args, '-c:v', codec, ...settings, '-c:a', 'aac', '-b:a', '192k',
       '-map_metadata', '-1', '-map_chapters', '-1', '-movflags', '+faststart', '-n', output], {
       onStdout: progress && (async (stream) => {
         for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
@@ -139,7 +141,7 @@ async function render(input, output, [videoFilter, audioFilter], media, cuts, ou
     const rendered = await probeMedia(output);
     requireVideoEnd(rendered, outputSeconds);
     return rendered.displayedDuration;
-  });
+  }, options.processingMode);
 }
 
 function numberOption(values, name, fallback, min, max) {
@@ -170,12 +172,13 @@ async function main() {
     help: { type: 'boolean', short: 'h' }, detector: { type: 'string' },
     'noise-db': { type: 'string' }, 'min-silence': { type: 'string' }, keep: { type: 'string' },
     'speech-threshold': { type: 'string' }, 'output-dir': { type: 'string' },
-    encoder: { type: 'string', default: 'auto' }, json: { type: 'boolean' }
+    encoder: { type: 'string', default: 'auto' }, mode: { type: 'string', default: 'balanced' }, json: { type: 'boolean' }
   } });
   if (values.help || process.argv.length === 2) {
     console.log('使い方: node silence-cut.mjs [設定] "動画ファイルのパス"\n' +
       '  --detector volume|silero (初期値 volume)\n' +
-      '  --encoder auto|cpu (初期値 auto、NVENC が使えない場合は CPU)\n' +
+      `  --encoder ${encoderChoices.join('|')} (初期値 auto、GPU が使えない場合は CPU)\n` +
+      '  --mode quality|balanced|speed (初期値 balanced)\n' +
       '  --min-silence 秒 (3)  --keep 秒 (1)\n' +
       `  --noise-db dB (${defaultNoiseDb}、変更時は --noise-db=-35 の形式)\n` +
       '  --speech-threshold 確率 (0.35)  --output-dir 出力先');
@@ -183,13 +186,15 @@ async function main() {
   }
   if (positionals.length !== 1) throw new Error('動画ファイルを1本指定してください。');
   const detector = values.detector ?? 'volume';
-  if (!['auto', 'cpu'].includes(values.encoder)) throw new Error('--encoder は auto または cpu を指定してください。');
+  if (!encoderChoices.includes(values.encoder)) throw new Error(`--encoder は ${encoderChoices.join('、')} のいずれかを指定してください。`);
+  if (!Object.hasOwn(processingModes, values.mode)) throw new Error('--mode は quality、balanced、speed のいずれかを指定してください。');
   if (!['volume', 'silero'].includes(detector)) throw new Error('--detector は volume または silero を指定してください。');
   if ((detector === 'volume' && values['speech-threshold'] !== undefined) ||
       (detector === 'silero' && values['noise-db'] !== undefined)) {
     throw new Error('--noise-db は volume 用、--speech-threshold は silero 用です。');
   }
   const options = {
+    encoder: values.encoder, processingMode: values.mode,
     detector, noiseDb: numberOption(values, 'noise-db', defaultNoiseDb, -100, -1),
     minSilence: numberOption(values, 'min-silence', 3, 0.2, 600),
     keep: numberOption(values, 'keep', 1, 0.2, 600),
@@ -235,7 +240,7 @@ async function main() {
       const lastCut = cuts.at(-1);
       const outputSeconds = media.duration - (lastCut.to - lastCut.at);
       const encodeStart = performance.now();
-      const rendered = await render(input, pendingOutput, filters, media, cuts, outputSeconds, values.encoder, progress);
+      const rendered = await render(input, pendingOutput, filters, media, cuts, outputSeconds, options, progress);
       encodeMs = Math.round(performance.now() - encodeStart);
       encoder = rendered.encoder;
       outputDuration = rendered.duration;
@@ -251,10 +256,10 @@ async function main() {
   }
   if (unconfirmedSpeech) log('音声の判定全体が無言だったため、変更を見送りました。');
   else if (cuts.length === 0) log('カット対象はありません。');
-  log(`無言検出 ${detectMs / 1000}秒　` + (encoder ? `書き出し ${encodeMs / 1000}秒 (${encoder})` : '書き出しなし'));
+  log(`無言検出 ${detectMs / 1000}秒　` + (encoder ? `書き出し ${encodeMs / 1000}秒 (${encoder}・${processingModes[values.mode].label})` : '書き出しなし'));
   log(`${timecode(media.displayedDuration)} → ${timecode(outputDuration)}\n比較レポート  ${report}`);
   if (cuts.length) log(`短縮した動画  ${output}`);
-  if (values.json) console.log(JSON.stringify({ report, media: cuts.length ? output : input, detectMs, encodeMs, encoder,
+  if (values.json) console.log(JSON.stringify({ report, media: cuts.length ? output : input, detectMs, encodeMs, encoder, processingMode: values.mode,
     originalDuration: media.displayedDuration, outputDuration, cuts: cuts.length, unconfirmedSpeech }));
 }
 

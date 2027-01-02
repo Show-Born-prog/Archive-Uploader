@@ -1,5 +1,6 @@
 import { basename } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { processingModes } from './video-encoder.mjs';
 
 const html = (value) => String(value).replace(/[&<>"']/g, (character) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
@@ -78,7 +79,7 @@ export function buildReport({ input, hasOutput, originalDuration, outputDuration
     <div><dt>短縮後</dt><dd>${timecode(outputDuration)}</dd></div>
     <div><dt>短縮時間</dt><dd>${timecode(Math.max(0, originalDuration - outputDuration))}（${cuts.length}箇所）</dd></div>
     <div><dt>無言検出</dt><dd>${timecode(detectMs / 1000)}</dd></div>
-    <div><dt>書き出し</dt><dd>${encoder ? `${timecode(encodeMs / 1000)}（${html(encoder)}）` : 'なし'}</dd></div>
+    <div><dt>書き出し${encoder ? `（${processingModes[options.processingMode].label}）` : ''}</dt><dd>${encoder ? `${timecode(encodeMs / 1000)}（${html(encoder)}）` : 'なし'}</dd></div>
   </dl>
   <div class="players">${player('original', '元動画', source)}${hasOutput ? player('edited', '短縮後', './trimmed.mp4') : ''}</div>
   <section class="edits" aria-label="カット箇所">${hasOutput ? `<h2>カット箇所</h2>

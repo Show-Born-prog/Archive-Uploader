@@ -9,9 +9,10 @@ import { listYouTubeArchives, uploadVideo, youtubeClient } from './youtube.mjs';
 export async function cutMedia(input, output, edit, progress) {
   const detectorOption = edit.detector === 'silero' ? `--speech-threshold=${edit.speechThreshold}` : `--noise-db=${edit.noiseDb}`;
   const result = await runTool(process.execPath, [join(project, 'silence-cut.mjs'), '--json', '--output-dir', output,
-    `--encoder=${edit.encoder ?? 'auto'}`, `--detector=${edit.detector}`, detectorOption, `--min-silence=${edit.minSilence}`, `--keep=${edit.keep}`, '--', input], {
+    `--encoder=${edit.encoder ?? 'auto'}`, `--mode=${edit.processingMode ?? 'balanced'}`, `--detector=${edit.detector}`,
+    detectorOption, `--min-silence=${edit.minSilence}`, `--keep=${edit.keep}`, '--', input], {
     onLine: progress && ((line) => {
-      const match = /^ARCHIVE_RENDER (h264_nvenc|libx264) (\S+)$/.exec(line);
+      const match = /^ARCHIVE_RENDER (h264_nvenc|h264_qsv|h264_amf|libx264) (\S+)$/.exec(line);
       if (match) progress(Number(match[2]), match[1]);
     })
   });

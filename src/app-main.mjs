@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { cpus } from 'node:os';
 import { access, stat, unlink } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { AppError, defaultSource, editSettings, findSource, hasApprovedScope, makeStore, matchesPreview, messageFor, project, runTool, saveSourceDraft, windowsPowerShell, withSource } from './app-store.mjs';
@@ -6,6 +7,7 @@ import { checkArchives, cutMedia, postArchiveUrl, publicState, runScheduledSourc
 import { cleanupPostedArchives, hasCleanupPending } from './archive-cleanup.mjs';
 import { twitchClient } from './twitch.mjs';
 import { connectYouTube } from './youtube.mjs';
+import { probeEncoders } from './video-encoder.mjs';
 
 const action = process.argv[2];
 const store = makeStore(process.env.ARCHIVE_UPLOADER_DATA);
@@ -74,7 +76,8 @@ async function environment() {
   }));
   const silero = (await Promise.all(['.cache/silero_vad.onnx', 'node_modules/onnxruntime-node/package.json'].map((path) =>
     access(join(project, path)).then(() => true, () => false)))).every(Boolean);
-  return { node: process.version, tools, silero };
+  const encoders = tools.find(tool => tool.name === 'FFmpeg').ready ? await probeEncoders(runTool) : [];
+  return { node: process.version, tools, silero, encoders, cpu: cpus()[0]?.model.trim() || 'CPU' };
 }
 
 async function installTools({ silero }) {

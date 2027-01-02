@@ -4,10 +4,12 @@ import { mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseYouTubeChannel, youtubeChannelId } from './youtube-channel.mjs';
+import { encoderChoices, processingModes } from './video-encoder.mjs';
 
 export const project = fileURLToPath(new URL('../', import.meta.url));
 export const windowsPowerShell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-const defaultEdit = { detector: 'volume', noiseDb: -30, minSilence: 3, keep: 1, speechThreshold: 0.35, encoder: 'auto' };
+const defaultEdit = { detector: 'volume', noiseDb: -30, minSilence: 3, keep: 1, speechThreshold: 0.35,
+  encoder: 'auto', processingMode: 'balanced' };
 export const defaultSource = { platform: 'twitch', channel: '', keywords: '雑談', categories: '', days: 1, time: '20:00', auto: false, autoSince: null, scope: null };
 export const firstSourceId = 'legacy';
 
@@ -132,11 +134,13 @@ function range(value, min, max, label) {
 export function editSettings(input) {
   if (!['volume', 'silero'].includes(input?.detector)) throw new AppError('検出方法を選択してください。');
   const encoder = input.encoder ?? defaultEdit.encoder;
-  if (!['auto', 'cpu'].includes(encoder)) throw new AppError('書き出し方法を選択してください。');
+  if (!encoderChoices.includes(encoder)) throw new AppError('エンコード方式を選択してください。');
+  const processingMode = input.processingMode ?? defaultEdit.processingMode;
+  if (typeof processingMode !== 'string' || !Object.hasOwn(processingModes, processingMode)) throw new AppError('処理モードを選択してください。');
   const minSilence = range(input.minSilence, 0.2, 600, '短縮する無言の長さ');
   const keep = range(input.keep, 0.2, 600, '残す長さ');
   if (keep >= minSilence) throw new AppError('残す長さは、短縮する無言の長さより短くしてください。');
-  return { detector: input.detector, encoder, minSilence, keep, noiseDb: range(input.noiseDb, -100, -1, '音量しきい値'),
+  return { detector: input.detector, encoder, processingMode, minSilence, keep, noiseDb: range(input.noiseDb, -100, -1, '音量しきい値'),
     speechThreshold: range(input.speechThreshold, 0.01, 0.99, '発話しきい値') };
 }
 
